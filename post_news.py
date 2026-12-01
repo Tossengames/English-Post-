@@ -390,11 +390,11 @@ def render_video(story):
             if music:
                 d = duration_of(music); ss = random.uniform(0, max(0, d - total - 2)) if d > total + 4 else 0
                 cmd += ["-stream_loop", "-1", "-ss", f"{ss:.2f}", "-t", f"{total:.3f}", "-i", music]; mi = 3
-            af = [f"[1:a]volume=0.7,apad=whole_dur={total:.3f}[sfx]",
+            af = [f"[1:a]volume=0.3,apad=whole_dur={total:.3f}[sfx]",
                   f"[2:a]aresample=48000,aformat=channel_layouts=stereo,apad=whole_dur={total:.3f}[voice]"]
             mix = ["[sfx]", "[voice]"]
             if mi:
-                af.append(f"[{mi}:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.10,afade=t=in:st=0:d=1,afade=t=out:st={max(0, total - 1.2):.2f}:d=1.2,apad=whole_dur={total:.3f}[music]"); mix.append("[music]")
+                af.append(f"[{mi}:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.05,afade=t=in:st=0:d=1,afade=t=out:st={max(0, total - 1.2):.2f}:d=1.2,apad=whole_dur={total:.3f}[music]"); mix.append("[music]")
             af.append("".join(mix) + f"amix=inputs={len(mix)}:duration=longest:dropout_transition=0,volume={len(mix)},alimiter=limit=0.95[a]")
             vf = "[0:v]scale=1080:1920:flags=lanczos,format=yuv420p[v]"
             mp4 = str(OUT_DIR / "reel.mp4")
@@ -763,7 +763,7 @@ window.renderAudioBase64 = async function () {
   });
   const dr = oc.createOscillator(); dr.type = 'sawtooth'; dr.frequency.value = 55;
   const lp = oc.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 180;
-  const dg = oc.createGain(); dg.gain.setValueAtTime(0.0001, 0); dg.gain.linearRampToValueAtTime(0.035, 1); dg.gain.setValueAtTime(0.035, Math.max(1, TL.total - 1)); dg.gain.linearRampToValueAtTime(0.0001, TL.total);
+  const dg = oc.createGain(); dg.gain.setValueAtTime(0.0001, 0); dg.gain.linearRampToValueAtTime(0.015, 1); dg.gain.setValueAtTime(0.015, Math.max(1, TL.total - 1)); dg.gain.linearRampToValueAtTime(0.0001, TL.total);
   dr.connect(lp); lp.connect(dg); out(dg, 0); dr.start(0); dr.stop(TL.total);
   const buf = await oc.startRendering(), L = buf.getChannelData(0), R = buf.getChannelData(1), i16 = new Int16Array(len * 2);
   for (let i = 0; i < len; i++) { i16[2 * i] = Math.max(-1, Math.min(1, L[i])) * 32767; i16[2 * i + 1] = Math.max(-1, Math.min(1, R[i])) * 32767; }
@@ -815,7 +815,7 @@ def main():
     print("\nScript:\n" + json.dumps(story, indent=2, ensure_ascii=False))
     mp4 = render_video(story)
     if DRY: print("Dry run: not posting."); return
-    ts = pick_publish_ts()
+    ts = None  # always publish immediately
     print("Scheduling for", dt.datetime.fromtimestamp(ts, dt.timezone.utc).isoformat() if ts else "immediate publish")
     tags = " ".join(t if t.startswith("#") else "#" + t for t in story.get("hashtags", [])[:6])
     desc = f"{story['headline']}\n\n{story.get('caption', '')}\n\nSource: {chosen['src']}\n\n{tags}".strip()
