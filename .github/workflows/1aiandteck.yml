@@ -1,0 +1,104 @@
+name: Tech and Gaming Shorts
+
+on:
+  schedule:
+    - cron: "15 13,19 * * *"   # runs 13:15 and 19:15 UTC, goes live 14:00 and 20:00 UTC
+  workflow_dispatch:
+    inputs:
+      publish_now:
+        description: "Publish immediately instead of scheduling"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Render only, do not post"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tech-shorts
+  cancel-in-progress: false
+
+jobs:
+  post:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install Python deps
+        run: pip install selenium requests edge-tts kokoro-onnx soundfile
+
+      - name: Cache voice models
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/kokoro
+            ~/.cache/piper
+          key: voices-kokoro-piper-v1
+
+      - name: Download Kokoro model
+        run: |
+          mkdir -p ~/.cache/kokoro
+          B=https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0
+          [ -f ~/.cache/kokoro/kokoro-v1.0.onnx ] || curl -fL -o ~/.cache/kokoro/kokoro-v1.0.onnx "$B/kokoro-v1.0.onnx" || echo "Kokoro failed, Edge will be used"
+          [ -f ~/.cache/kokoro/voices-v1.0.bin ]  || curl -fL -o ~/.cache/kokoro/voices-v1.0.bin  "$B/voices-v1.0.bin"  || echo "Kokoro voices failed, Edge will be used"
+
+      - name: Download Piper (last-resort voice)
+        run: |
+          mkdir -p ~/.cache/piper
+          if [ ! -f ~/.cache/piper/piper ]; then
+            curl -fL -o /tmp/piper.tar.gz "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_x86_64.tar.gz" || exit 0
+            mkdir -p /tmp/pe && tar -xzf /tmp/piper.tar.gz -C /tmp/pe
+            F=$(find /tmp/pe -name piper -type f | head -1)
+            [ -n "$F" ] && cp "$F" ~/.cache/piper/piper && chmod +x ~/.cache/piper/piper
+            find /tmp/pe -name "*.so*" -exec cp {} ~/.cache/piper/ \;
+          fi
+          V=~/.cache/piper/en_US-jenny_dioco-medium.onnx
+          if [ ! -f "$V" ]; then
+            curl -fL -o "$V" "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/jenny_dioco/medium/en_US-jenny_dioco-medium.onnx" || true
+            curl -fL -o "$V.json" "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/jenny_dioco/medium/en_US-jenny_dioco-medium.onnx.json" || true
+          fi
+
+      - name: Make and schedule the video
+        run: python post_news.py
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
+          FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
+          PUBLISH_HOURS_UTC: "14,20"
+          PUBLISH_NOW: ${{ inputs.publish_now }}
+          DRY_RUN: ${{ inputs.dry_run }}
+
+      - name: Remember the posted story
+        if: ${{ success() && inputs.dry_run != true }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add posted.json || true
+          if git diff --cached --quiet; then
+            echo "Nothing new."
+          else
+            git commit -m "Remember posted story"
+            git pull --rebase origin "${GITHUB_REF_NAME}" || true
+            git push
+          fi
+
+      - name: Keep preview video (dry runs)
+        if: ${{ always() && inputs.dry_run == true }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reel-preview
+          path: out/reel.mp4
