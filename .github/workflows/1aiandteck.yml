@@ -2,13 +2,9 @@ name: Tech and Gaming Shorts
 
 on:
   schedule:
-    - cron: "15 13,19 * * *"   # runs 13:15 and 19:15 UTC, goes live 14:00 and 20:00 UTC
+    - cron: "50 13,19 * * *"   # runs 13:50 and 19:50 UTC, posts when the render finishes
   workflow_dispatch:
     inputs:
-      publish_now:
-        description: "Publish immediately instead of scheduling"
-        type: boolean
-        default: false
       dry_run:
         description: "Render only, do not post"
         type: boolean
@@ -72,14 +68,12 @@ jobs:
             curl -fL -o "$V.json" "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/jenny_dioco/medium/en_US-jenny_dioco-medium.onnx.json" || true
           fi
 
-      - name: Make and schedule the video
+      - name: Make and post the video
         run: python post_news.py
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
           FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
-          PUBLISH_HOURS_UTC: "14,20"
-          PUBLISH_NOW: ${{ inputs.publish_now }}
           DRY_RUN: ${{ inputs.dry_run }}
 
       - name: Remember the posted story
