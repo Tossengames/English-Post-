@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Pick a hot tech/gaming story -> write a short script -> voice -> render video -> schedule on Facebook."""
+"""Pick a hot tech/gaming story -> write a social-style script -> voice -> render video (robot + captions + topic images) -> post to Facebook."""
 import os, sys, json, re, math, time, random, subprocess, base64, asyncio, hashlib, tempfile, glob
 import html as htmllib, array, wave
 import datetime as dt
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urljoin
 import xml.etree.ElementTree as ET
 import requests
 
@@ -20,17 +20,20 @@ GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
 FB_TOKEN = os.environ.get("FB_PAGE_TOKEN")
 FB_PAGE_ID = os.environ.get("FB_PAGE_ID")
 FB_VER = os.environ.get("FB_API_VERSION", "v24.0")
-PUBLISH_HOURS_UTC = [int(x) for x in os.environ.get("PUBLISH_HOURS_UTC", "14,20").split(",")]
 DRY = os.environ.get("DRY_RUN", "false").lower() == "true"
-PUBLISH_NOW = os.environ.get("PUBLISH_NOW", "false").lower() == "true"
+USE_IMAGES = os.environ.get("USE_IMAGES", "true").lower() == "true"   # topic images from the article; set false to always use generated backgrounds
 
+# Voice: Kokoro first, then Edge, then Piper. Each personality has its own voices; set KOKORO_VOICE / EDGE_VOICE to force one voice for everything.
+TTS_ORDER = os.environ.get("TTS_ORDER", "kokoro,edge,piper").split(",")
+EDGE_RATE = os.environ.get("EDGE_RATE", "+8%")
 KOKORO_DIR = Path.home() / ".cache/kokoro"
-KOKORO_VOICE = os.environ.get("KOKORO_VOICE", "am_michael")
-EDGE_VOICE = os.environ.get("EDGE_VOICE", "en-US-AndrewNeural")
-EDGE_RATE = os.environ.get("EDGE_RATE", "+6%")
+CUR = {"kokoro": os.environ.get("KOKORO_VOICE") or "am_fenrir", "edge": os.environ.get("EDGE_VOICE") or "en-US-AndrewMultilingualNeural"}
+PERSONA_PICK = os.environ.get("PERSONA", "auto").lower()
+FORMAT_PICK = os.environ.get("FORMAT", "auto").lower()
 PIPER_BIN = str(Path.home() / ".cache/piper/piper")
 PIPER_VOICE = str(Path.home() / ".cache/piper/en_US-jenny_dioco-medium.onnx")
 MUSIC_EXT = ["mp3", "wav", "m4a", "aac", "ogg", "flac", "opus"]
+MUSIC_VOLUME = float(os.environ.get("MUSIC_VOLUME", "0.06"))
 
 FEEDS = [
     ("The Verge", "https://www.theverge.com/rss/index.xml"),
@@ -52,6 +55,22 @@ KW = re.compile(r"\b(gpu|gpus|nvidia|geforce|rtx|radeon|amd|ryzen|intel|cpu|cpus
                 r"laptop|monitor|microsoft|sony|meta|google|apple|tesla|robot)\b", re.I)
 STOP = set("this that with from have will about their they what when your into over more than been were after which would could "
            "says said just also new now first year years week next make made like your".split())
+
+# ---- topic filter: TOPIC = all | tech | games | hardware | ai | consoles (or a comma list like "games,consoles") ----
+_HW = r"gpu|gpus|nvidia|geforce|rtx|radeon|amd|ryzen|intel|cpu|cpus|chip|chips|semiconductor|tsmc|ddr5|ssd|nand|motherboard|laptop|monitor|benchmark|handheld|snapdragon|qualcomm|dlss|fsr"
+_GAMES = r"game|games|gaming|gamer|steam|valve|xbox|playstation|ps5|ps6|nintendo|switch 2|gta|esports|dlc|patch|rpg|fps|indie|ubisoft|activision|blizzard|epic games|capcom|sega|bethesda|minecraft|fortnite"
+_CONSOLES = r"playstation|ps5|ps6|xbox|nintendo|switch 2|steam deck|handheld|console|consoles|rog ally|legion go"
+_AI = r"ai|openai|chatgpt|gemini|claude|anthropic|llm|gpt|deepseek|copilot|robot|robots|machine learning|neural|midjourney|sora"
+_GENERAL = r"apple|iphone|android|samsung|google|microsoft|meta|tesla|windows|linux|smartphone|software|startup|spacex"
+TOPIC_PATTERNS = {"hardware": _HW, "games": _GAMES, "consoles": _CONSOLES, "ai": _AI, "tech": "|".join([_HW, _AI, _GENERAL])}
+TOPIC = os.environ.get("TOPIC", "all")
+
+def topic_regex(spec):
+    names = [x.strip() for x in (spec or "all").lower().split(",") if x.strip()]
+    pats = [TOPIC_PATTERNS[n] for n in names if n in TOPIC_PATTERNS]
+    if not names or "all" in names or not pats: return KW
+    return re.compile(r"\b(" + "|".join(pats) + r")\b", re.I)
+TOPIC_RE = topic_regex(TOPIC)
 
 # ============================ HELPERS ============================
 def load_hist():
@@ -86,6 +105,8 @@ def parse_date(s):
     except Exception: pass
     try: return dt.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
     except Exception: return None
+
+def run(cmd): return subprocess.run(cmd, capture_output=True)
 
 # ============================ SOURCES ============================
 def fetch_rss(name, url):
@@ -139,7 +160,7 @@ def is_dupe(it, hist):
         if overlap(it["tok"], tokens(h.get("title", ""))) >= 0.6: return True
     return False
 
-def gather(hist):
+def gather(hist, rx):
     print("Fetching sources...")
     items = []
     for n, u in FEEDS: items += fetch_rss(n, u)
@@ -149,7 +170,7 @@ def gather(hist):
         uid = hashlib.md5(it["url"].split("?")[0].encode()).hexdigest()[:16]
         if uid in seen: continue
         seen.add(uid); it["uid"] = uid
-        if not KW.search(it["title"] + " " + it["summary"][:300]): continue
+        if not rx.search(it["title"] + " " + it["summary"][:300]): continue
         age = (now - it["ts"]) / 3600 if it["ts"] else 12
         if age > 48 or age < -1: continue
         it["tok"] = tokens(it["title"]); it["age"] = max(0, age)
@@ -158,58 +179,142 @@ def gather(hist):
     for it in cands:
         others = {o["src"] for o in cands if o is not it and o["src"] != it["src"] and len(it["tok"] & o["tok"]) >= 3}
         it["score"] = (0.5 * max(0, 1 - it["age"] / 36) + 0.9 * it["pop"] + 0.35 * min(len(others), 3)
-                       + (0.25 if KW.search(it["title"]) else 0) + random.random() * 0.05)
+                       + (0.25 if rx.search(it["title"]) else 0) + random.random() * 0.05)
     cands.sort(key=lambda x: -x["score"])
     print(f"{len(cands)} candidates. Top 5:")
     for c in cands[:5]: print(f"  {c['score']:.2f} | {c['src']} | {c['title'][:80]}")
     return cands
 
-def fetch_article(url):
+# ============================ ARTICLE TEXT + IMAGES ============================
+def fetch_page(url):
     try:
         r = requests.get(url, headers=UA, timeout=15)
         if r.status_code != 200 or "html" not in r.headers.get("content-type", ""): return ""
-        t = re.sub(r"(?is)<(script|style|noscript|svg|nav|footer|header|form|aside)[^>]*>.*?</\1>", " ", r.text)
-        paras = [clean(p) for p in re.findall(r"(?is)<p[^>]*>(.*?)</p>", t)]
-        return " ".join(p for p in paras if len(p) > 60)[:3500]
+        return r.text
     except Exception: return ""
+
+def article_text(page):
+    t = re.sub(r"(?is)<(script|style|noscript|svg|nav|footer|header|form|aside)[^>]*>.*?</\1>", " ", page)
+    paras = [clean(p) for p in re.findall(r"(?is)<p[^>]*>(.*?)</p>", t)]
+    return " ".join(p for p in paras if len(p) > 60)[:3500]
+
+BAD_IMG = re.compile(r"(logo|icon|avatar|sprite|pixel|tracking|placeholder|default|favicon|badge|banner-ad|\.svg|\.gif|gravatar|author)", re.I)
+def extract_images(page, base):
+    urls = []
+    for pat in (r'<meta[^>]+(?:property|name)=["\'](?:og:image(?::secure_url)?|twitter:image)["\'][^>]*content=["\']([^"\']+)',
+                r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\']'):
+        urls += re.findall(pat, page, re.I)
+    body = re.sub(r"(?is)<(script|style|nav|footer|header|aside)[^>]*>.*?</\1>", " ", page)
+    for m in re.findall(r'<img[^>]+(?:data-src|src)=["\']([^"\']+)["\']', body, re.I)[:30]: urls.append(m)
+    out, seen = [], set()
+    for u in urls:
+        u = urljoin(base, htmllib.unescape(u.strip()))
+        if not u.startswith("http") or BAD_IMG.search(u) or u in seen: continue
+        seen.add(u); out.append(u)
+    return out
+
+def prepare_images(urls, tmp, maxn=3):
+    """Download, sanity-check and shrink article images, return data URLs for the page."""
+    got, hashes = [], set()
+    for i, u in enumerate(urls[:10]):
+        if len(got) >= maxn: break
+        try:
+            r = requests.get(u, headers=UA, timeout=15, stream=True)
+            if r.status_code != 200 or "image" not in r.headers.get("content-type", ""): continue
+            data = r.raw.read(8_000_000, decode_content=True)
+            h = hashlib.md5(data).hexdigest()
+            if h in hashes or len(data) < 15_000: continue
+            raw, jpg = os.path.join(tmp, f"img{i}.bin"), os.path.join(tmp, f"img{i}.jpg")
+            open(raw, "wb").write(data)
+            pr = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", raw], capture_output=True, text=True)
+            w, hh = [int(x) for x in pr.stdout.strip().split(",")[:2]]
+            if w < 600 or hh < 340 or not 0.55 < w / hh < 2.6: continue
+            if run(["ffmpeg", "-y", "-i", raw, "-frames:v", "1", "-vf", "scale='min(1080,iw)':-2", "-q:v", "3", jpg]).returncode != 0: continue
+            hashes.add(h); got.append("data:image/jpeg;base64," + base64.b64encode(open(jpg, "rb").read()).decode())
+            print(f"  image ok: {w}x{hh} {u[:80]}")
+        except Exception as e: print(f"  image skipped: {e}")
+    return got
 
 def build_facts(c):
     parts = [f"Headline: {c['title']}", f"Source: {c['src']}"]
     if c["summary"]: parts.append("Summary: " + c["summary"][:800])
-    art = fetch_article(c["url"])
-    if art: parts.append("Article text: " + art)
-    return "\n".join(parts)
+    page = fetch_page(c["url"])
+    if page:
+        art = article_text(page)
+        if art: parts.append("Article text: " + art)
+    return "\n".join(parts), (extract_images(page, c["url"]) if page else [])
 
 # ============================ SCRIPT WRITING ============================
-PERSONA = """You write the voiceover for a fast tech and gaming news Shorts channel. One narrator, always the same character:
-- A sharp, dry-witted PC builder and gamer who already read every release note, so the viewer does not have to.
-- Talks like a friend texting you the one thing you need to know. Plain words, contractions, short punchy sentences, mild deadpan.
-- Always gives exact figures (price, specs, dates, percentages) when the source has them. Says plainly when something is a rumor.
-- Has opinions about value ("that price is steep") but stays fair. Never insults people or companies."""
+INTRO = "You write the voiceover for a fast tech and gaming Shorts channel. The narrator has the personality below and stays in character the whole time."
 
-RULES = """HARD RULES:
-1. The first spoken words are the news itself: the main subject plus the main fact. No greeting, no intro, no "so", no "breaking", no "today".
-2. Use ONLY facts found in SOURCE MATERIAL. Never invent numbers, dates, prices, names or quotes. If it is unconfirmed, say so ("reportedly", "rumor", "not confirmed") and set label to RUMOR or LEAK.
-3. Write for the ear: short sentences, say "percent" not "%", spell out anything awkward to read aloud. Do not copy sentences from the source.
-4. 3 to 5 beats. Each beat is 8 to 18 spoken words. Total 40 to 65 spoken words.
-5. At most ONE short dry quip in the whole script. No hype words (insane, crazy, mind-blowing, game-changer, revolutionary), no emoji, no hashtags in "say".
-6. Never mention AI-written content, scripts, automation, this channel, subscribing, following, or liking.
-7. The last beat is the so-what for the viewer (price, date, what to do, or what it means). Do not end with a question.
-8. Card rules: beat 1 card is type "headline" and big = the on-screen headline (max 9 words, same news as the first spoken line).
-   Later beats use "stat" (big = one figure from the source like "$599" or "32GB", small = what it is), "vs" (a/av = first name/value, b/bv = second name/value, only if both values are in the source), or "text" (big = max 4 words, small = short detail). Vary the card types."""
+PERSONAS = {
+    "deadpan": {"kokoro": "am_fenrir", "edge": "en-US-AndrewMultilingualNeural", "shell": "#EEF2FF", "desc": """- A sharp, dry-witted PC builder and gamer talking straight to the viewer, like a friend who just saw something and has to tell you.
+- Plain words, contractions, short punchy sentences, mild deadpan, a little attitude.
+- Gives exact figures when the source has them and says plainly when something is a rumor.
+- Has opinions about value and hype, always fair."""},
+    "hype": {"kokoro": "am_puck", "edge": "en-US-GuyNeural", "shell": "#FFE6CF", "desc": """- A high-energy gamer hype man who is genuinely excited about hardware and games.
+- Fast, upbeat, punchy, with "wait" and "oh" moments, rhetorical questions and big reactions. Excited but never fake: only hype what the facts support.
+- Short exclamations are fine. Still exact with numbers.
+- Treats the viewer like a buddy who has to hear this."""},
+    "skeptic": {"kokoro": "bm_george", "edge": "en-GB-RyanNeural", "shell": "#DDF3E6", "desc": """- A dry, skeptical consumer advocate who has seen too many overpromised launches.
+- Questions the marketing, follows the money, asks what it costs and what you actually get. Calm, wry, slightly British.
+- Always separates what is confirmed from what is only claimed.
+- Fair: gives credit when something is genuinely good."""},
+    "explainer": {"kokoro": "bm_fable", "edge": "en-GB-ThomasNeural", "shell": "#E2EAFF", "desc": """- A friendly, nerdy explainer who makes complicated tech click in one line.
+- May use one quick everyday comparison ("think of it like...") at most. Warm, patient, curious, never condescending.
+- Focuses on why it matters for the viewer's wallet, games or setup.
+- Exact with numbers and honest about what is unknown."""},
+}
+
+FORMATS = {
+    "breakdown": {"layout": "panel", "min_beats": 5, "max_beats": 6, "words": (40, 80), "structure": """FORMAT: BREAKDOWN (a social media short, NOT a news report)
+- Beat 1 is the HOOK, 6 to 12 words: open mid-action with the most surprising fact, tension or stake, aimed at the viewer. It must name the real subject. Never use news phrasing like "reports say", "according to", "here's the latest".
+- Beat 2: one quick fact of context.
+- Beats 3 and 4: the reveal, with the most specific number or detail, plus the narrator's take.
+- Last beat: the so-what for the viewer, ending with a short question that invites comments, 4 to 9 words.
+- 5 or 6 beats, each 5 to 12 spoken words, 45 to 75 spoken words in total."""},
+    "hot_take": {"layout": "full", "min_beats": 4, "max_beats": 5, "words": (35, 70), "structure": """FORMAT: HOT TAKE
+- Beat 1 opens with a bold opinion about this news, 6 to 12 words, that makes people want to reply. It must name the real subject.
+- Beat 2: the fact the opinion is based on.
+- Beats 3 and 4: two short reasons, each with a specific detail from the source.
+- Last beat: the verdict, then ask the viewer whether they agree, 4 to 9 words.
+- 5 beats, each 5 to 12 spoken words, 40 to 65 spoken words in total."""},
+    "three_things": {"layout": "tv", "min_beats": 5, "max_beats": 5, "words": (35, 80), "structure": """FORMAT: THREE THINGS
+- Beat 1 is the hook: name the subject and promise three things worth knowing, 6 to 12 words.
+- Beats 2, 3 and 4 are the three things. Begin them with "One,", "Two," and "Three," and give one specific fact each, 6 to 14 words, ideally with a number.
+- Beat 5: your verdict plus a short question for the comments, 4 to 9 words.
+- Exactly 5 beats, 40 to 70 spoken words in total."""},
+    "quick_hit": {"layout": "kinetic", "min_beats": 4, "max_beats": 5, "words": (22, 58), "structure": """FORMAT: QUICK HIT
+- Very fast and punchy: 4 or 5 beats of 4 to 9 spoken words each, 28 to 50 spoken words in total.
+- Beat 1 is the hook and names the subject. Then the key fact, the number, and the so-what.
+- The last beat is a very short question for the comments."""},
+}
+
+COMMON_RULES = """HARD RULES:
+1. No greeting, no intro, no "so", no "breaking", no "today", no "guys".
+2. Use ONLY facts found in SOURCE MATERIAL. Never invent numbers, dates, prices, names or quotes. If unconfirmed, say so ("reportedly", "rumor", "not confirmed") and set label to RUMOR or LEAK. Paraphrase, never copy sentences.
+3. WRITE FOR THE EAR so a text-to-speech voice reads it naturally:
+   - Punctuate every beat for speech: a comma at each natural breath, a period after each short sentence, a question mark on questions, at most one ellipsis in the whole script.
+   - Spell numbers as words: "five hundred ninety nine dollars", "twenty twenty six", "thirty two gigabytes", "twenty percent".
+   - Say model names the way people say them: "RTX 5090" becomes "R T X fifty ninety", "RX 9070" becomes "R X ninety seventy", "PS5" becomes "PlayStation five".
+   - No parentheses, slashes, hyphenated words, symbols (%, $, &) or abbreviations (write "versus", "gigabytes", "percent").
+4. At most ONE short quip in the whole script. No hype words (insane, crazy, mind-blowing, game-changer, revolutionary), no emoji or hashtags inside "say".
+5. Never mention that the content is AI-written, scripts, automation, this channel, subscribing, following, or liking.
+6. Each beat has "mood" (neutral, excited, smug, shock or think) matching what the narrator feels, and optionally one "emoji" that fits the beat (empty string if none). Vary the moods.
+7. Cards: beat 1 card is type "headline" and big = an on-screen hook of max 8 words (punchy, not identical to the spoken line). Later beats use "stat" (big = one figure from the source like "$599" or "32GB", small = what it is), "vs" (a/av and b/bv, only if both values are in the source), or "text" (big = max 4 words). Vary the card types; use null on beats that do not need a card."""
 
 SCHEMA = """Return ONLY JSON:
-{"label":"NEWS|RUMOR|LEAK|OFFICIAL|DEAL","headline":"...","beats":[{"say":"...","card":{"type":"headline|stat|text|vs","big":"","small":"","a":"","av":"","b":"","bv":""}}],
-"caption":"1-2 sentence Facebook caption, plain, no emoji","hashtags":["#tag","#tag","#tag","#tag","#tag"]}"""
+{"label":"NEWS|RUMOR|LEAK|OFFICIAL|DEAL","headline":"...","beats":[{"say":"...","mood":"neutral","emoji":"","card":{"type":"headline|stat|text|vs","big":"","small":"","a":"","av":"","b":"","bv":""}}],
+"caption":"1-2 sentence Facebook caption in the narrator's voice, no emoji","hashtags":["#tag","#tag","#tag","#tag","#tag"]}"""
 
 BAD_START = re.compile(r"^(hey|hi|hello|so|ok|okay|yo|welcome|breaking|guys|today|alright|listen|well)\b", re.I)
 BAD_ANY = re.compile(r"\b(as an ai|language model|this video|this channel|subscribe|follow (us|me|for)|like and share|smash|let that sink in|"
-                     r"game[- ]changer|you won'?t believe|insane|mind[- ]blowing|revolutionary)\b", re.I)
+                     r"game[- ]changer|you won'?t believe|insane|mind[- ]blowing|revolutionary|reports say|according to|here'?s the latest)\b", re.I)
 
 def ask_gemini(prompt):
     url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_KEY}"
     body = {"contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.8, "topP": 0.95, "maxOutputTokens": 4096, "responseMimeType": "application/json",
+            "generationConfig": {"temperature": 0.85, "topP": 0.95, "maxOutputTokens": 4096, "responseMimeType": "application/json",
                                  "thinkingConfig": {"thinkingBudget": 0}}}
     try:
         r = requests.post(url, json=body, timeout=90); r.raise_for_status()
@@ -217,39 +322,53 @@ def ask_gemini(prompt):
     except Exception as e:
         print(f"  Gemini error: {e}"); return None
 
-def validate(s):
+def validate(s, fmt):
     try:
-        beats = s["beats"]
-        if not 3 <= len(beats) <= 6: return "need 3 to 5 beats"
-        words = sum(len(b["say"].split()) for b in beats)
-        if not 30 <= words <= 80: return f"spoken words must be 40 to 65 (got {words})"
+        f = FORMATS[fmt]; beats = s["beats"]
+        if not f["min_beats"] <= len(beats) <= f["max_beats"]: return f"need {f['min_beats']} to {f['max_beats']} beats"
+        words = sum(len(b["say"].split()) for b in beats); lo, hi = f["words"]
+        if not lo <= words <= hi: return f"spoken words must be {lo} to {hi} (got {words})"
         if BAD_START.search(beats[0]["say"].strip()): return "first beat starts with a greeting or filler"
-        if any(BAD_ANY.search(b["say"]) for b in beats): return "contains a banned phrase or hype word"
-        if beats[0]["card"].get("type") != "headline": return "beat 1 card must be headline"
+        if any(BAD_ANY.search(b["say"]) for b in beats): return "contains a banned phrase or hype/news phrasing"
+        if not beats[0].get("card") or beats[0]["card"].get("type") != "headline": return "beat 1 card must be headline"
         if not s.get("headline") or len(s["headline"].split()) > 11: return "headline missing or too long"
+        if not any(re.search(r"[,.!?]", b["say"]) for b in beats): return "no punctuation in the script"
+        if fmt == "three_things" and not all(re.match(r"\s*(one|two|three)\b", beats[i]["say"], re.I) for i in (1, 2, 3)): return 'beats 2 to 4 must start with "One,", "Two," and "Three,"'
         return None
     except Exception as e: return f"bad structure: {e}"
 
-def make_script(cand, facts):
+def make_script(cand, facts, persona, fmt):
     feedback = ""
     for attempt in range(3):
-        prompt = f"{PERSONA}\n\n{RULES}\n\n{SCHEMA}\n\nSOURCE MATERIAL:\n{facts}\n{feedback}"
+        prompt = (f"{INTRO}\n\nNARRATOR PERSONALITY:\n{PERSONAS[persona]['desc']}\n\n{FORMATS[fmt]['structure']}\n\n{COMMON_RULES}\n\n{SCHEMA}\n\n"
+                  f"SOURCE MATERIAL:\n{facts}\n{feedback}")
         raw = ask_gemini(prompt)
         if not raw: continue
         try: s = json.loads(re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.M).strip())
         except Exception: feedback = "\nYour last answer was not valid JSON. Return only the JSON object."; continue
-        err = validate(s)
+        err = validate(s, fmt)
         if err: print(f"  script rejected: {err}"); feedback = f"\nYour last answer was rejected: {err}. Fix it."; continue
         s["source"] = cand["src"]; return s
     return None
 
 # ============================ VOICE ============================
+PRON = [(r"\bGPUs\b", "G P Us"), (r"\bGPU\b", "G P U"), (r"\bCPUs\b", "C P Us"), (r"\bCPU\b", "C P U"), (r"\bRTX\b", "R T X"), (r"\bGTX\b", "G T X"),
+        (r"\bAMD\b", "A M D"), (r"\bSSD\b", "S S D"), (r"\bNVMe\b", "N V M E"), (r"\bVRAM\b", "V ram"), (r"\bDLSS\b", "D L S S"), (r"\bFSR\b", "F S R"),
+        (r"\bOLED\b", "oh led"), (r"\bHDR\b", "H D R"), (r"\bUSB\b", "U S B"), (r"\bLLMs?\b", "L L M"), (r"\bPS5\b", "PlayStation five"),
+        (r"\bPS6\b", "PlayStation six"), (r"\bTSMC\b", "T S M C"), (r"\bGB\b", "gigabytes"), (r"\bTB\b", "terabytes"), (r"\bFPS\b", "F P S"),
+        (r"\bvs\.?(?=\s)", "versus"), (r"\bAI\b", "A I"), (r"\b4K\b", "four K"), (r"\b8K\b", "eight K")]
+
 def clean_tts(t):
     t = t.replace("\u2014", ", ").replace("\u2013", ", ").replace("%", " percent").replace("&", " and ")
-    t = t.replace("*", "").replace("#", "").replace("_", "")
-    return re.sub(r"\s+", " ", t).strip()
-
-def run(cmd): return subprocess.run(cmd, capture_output=True)
+    t = re.sub(r"\$\s?(\d[\d,\.]*)", r"\1 dollars", t)
+    t = re.sub(r"(?<=\d)\s?GB\b", " gigabytes", t); t = re.sub(r"(?<=\d)\s?TB\b", " terabytes", t)
+    t = re.sub(r"(?<=\d)\s?(?:fps|FPS)\b", " F P S", t); t = re.sub(r"(?<=\d)\s?[Hh]z\b", " hertz", t)
+    t = re.sub(r"[*#_()\[\]/\\]", " ", t)
+    t = re.sub(r"(?<=[A-Za-z])-(?=[A-Za-z])", " ", t)
+    for pat, rep_ in PRON: t = re.sub(pat, rep_, t)
+    t = re.sub(r"\s+", " ", t).strip()
+    if t and t[-1] not in ".!?": t += "."
+    return t
 
 _kokoro = None
 def kokoro_speak(text, out):
@@ -262,7 +381,7 @@ def kokoro_speak(text, out):
             from kokoro_onnx import Kokoro
             _kokoro = Kokoro(str(m), str(v))
         import soundfile as sf
-        samples, sr = _kokoro.create(text, voice=KOKORO_VOICE, speed=1.05, lang="en-us")
+        samples, sr = _kokoro.create(text, voice=CUR["kokoro"], speed=1.05, lang="en-us")
         sf.write(out, samples, sr)
         return Path(out).exists() and Path(out).stat().st_size > 100
     except Exception as e:
@@ -270,7 +389,7 @@ def kokoro_speak(text, out):
 
 async def _edge(text, mp3):
     import edge_tts
-    await edge_tts.Communicate(text, EDGE_VOICE, rate=EDGE_RATE).save(mp3)
+    await edge_tts.Communicate(text, CUR["edge"], rate=EDGE_RATE).save(mp3)
 
 def edge_speak(text, out):
     mp3 = out + ".mp3"
@@ -290,9 +409,9 @@ def piper_speak(text, out):
     except Exception as e:
         print(f"  Piper error: {e}"); return False
 
-ENGINES = [("Kokoro", kokoro_speak), ("Edge", edge_speak), ("Piper", piper_speak)]
+ENGINE_FUNCS = {"kokoro": kokoro_speak, "edge": edge_speak, "piper": piper_speak}
 
-def norm_wav(src, dst):  # 24 kHz mono, leading/trailing silence trimmed so captions line up
+def norm_wav(src, dst):  # 24 kHz mono, leading/trailing silence trimmed
     af = ("silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.02,areverse,"
           "silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.02,areverse")
     r = run(["ffmpeg", "-y", "-i", src, "-af", af, "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", dst])
@@ -304,8 +423,10 @@ def duration_of(p):
     except Exception: return 0.0
 
 def synth_all(lines, tmp):
-    """One engine for the whole video so the voice stays consistent. If it fails on any line, try the next engine."""
-    for name, fn in ENGINES:
+    """One engine for the whole video so the voice stays consistent; if it fails on any line, move to the next engine."""
+    for name in TTS_ORDER:
+        fn = ENGINE_FUNCS.get(name.strip())
+        if not fn: continue
         print(f"Voice engine: {name}")
         segs = []
         for i, line in enumerate(lines):
@@ -344,13 +465,14 @@ def pick_music():
     return random.choice(found) if found else None
 
 # ============================ RENDER ============================
-def render_video(story):
+def render_video(story, img_urls):
     from selenium import webdriver
     from selenium.webdriver.chrome.options import Options
     opts = Options()
-    for a in ["--headless=new", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--window-size=1280,900",
-              "--force-device-scale-factor=1", "--autoplay-policy=no-user-gesture-required", "--disable-background-timer-throttling",
-              "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows", "--no-first-run", "--allow-file-access-from-files"]:
+    for a in ["--headless=new", "--no-sandbox", "--disable-dev-shm-usage", "--window-size=1280,900", "--force-device-scale-factor=1",
+              "--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", "--enable-webgl",
+              "--autoplay-policy=no-user-gesture-required", "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
+              "--disable-backgrounding-occluded-windows", "--no-first-run", "--allow-file-access-from-files"]:
         opts.add_argument(a)
     driver = webdriver.Chrome(options=opts); driver.set_script_timeout(600)
     driver.get("file://" + os.path.abspath(HTML_FILE))
@@ -359,10 +481,17 @@ def render_video(story):
         time.sleep(1)
     else:
         driver.quit(); raise RuntimeError("Page never became ready")
+    mp4 = str(OUT_DIR / "reel.mp4"); used_images = 0
     try:
-        page = {"label": story["label"], "headline": story["headline"], "source": story["source"], "beats": story["beats"]}
+        print("3D robot (WebGL):", driver.execute_script("return window._webgl === true;"))
+        page = {"label": story["label"], "headline": story["headline"], "source": story["source"], "beats": story["beats"], "seed": random.randint(1, 10**9), "layout": story["layout"], "shell": story["shell"]}
         lines = driver.execute_script("return window.setStory(arguments[0]).lines;", page)
         with tempfile.TemporaryDirectory() as tmp:
+            if USE_IMAGES and img_urls:
+                imgs = prepare_images(img_urls, tmp)
+                if imgs:
+                    used_images = driver.execute_async_script("var cb=arguments[arguments.length-1]; window.setImages(arguments[0]).then(cb).catch(function(){cb(0);});", imgs)
+            print(f"Topic images in video: {used_images}")
             segs = synth_all(lines, tmp)
             if not segs: raise RuntimeError("All voice engines failed")
             durs = [duration_of(s) for s in segs]
@@ -378,26 +507,15 @@ def render_video(story):
             voice_wav = os.path.join(tmp, "voice.wav")
             if not concat_wavs(parts, voice_wav): raise RuntimeError("Voice concat failed")
             driver.execute_script("window.setEnv(arguments[0]);", compute_env(voice_wav, total))
-            print("Rendering sound effects...")
-            b64a = driver.execute_async_script("var done=arguments[arguments.length-1]; window.renderAudioBase64().then(done).catch(function(){done(null);});")
-            sfx = str(OUT_DIR / "sfx.raw")
-            if b64a: open(sfx, "wb").write(base64.b64decode(b64a))
-            else: run(["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", f"{total:.3f}", "-f", "s16le", sfx])
             music = pick_music(); print("Music:", music)
-            cmd = ["ffmpeg", "-y", "-f", "image2pipe", "-framerate", str(FPS), "-c:v", "mjpeg", "-i", "-", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", sfx,
-                   "-i", voice_wav]
-            mi = None
+            cmd = ["ffmpeg", "-y", "-f", "image2pipe", "-framerate", str(FPS), "-c:v", "mjpeg", "-i", "-", "-i", voice_wav]
+            af = [f"[1:a]aresample=48000,aformat=channel_layouts=stereo,apad=whole_dur={total:.3f}[voice]"]; mix = ["[voice]"]
             if music:
                 d = duration_of(music); ss = random.uniform(0, max(0, d - total - 2)) if d > total + 4 else 0
-                cmd += ["-stream_loop", "-1", "-ss", f"{ss:.2f}", "-t", f"{total:.3f}", "-i", music]; mi = 3
-            af = [f"[1:a]volume=0.3,apad=whole_dur={total:.3f}[sfx]",
-                  f"[2:a]aresample=48000,aformat=channel_layouts=stereo,apad=whole_dur={total:.3f}[voice]"]
-            mix = ["[sfx]", "[voice]"]
-            if mi:
-                af.append(f"[{mi}:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.05,afade=t=in:st=0:d=1,afade=t=out:st={max(0, total - 1.2):.2f}:d=1.2,apad=whole_dur={total:.3f}[music]"); mix.append("[music]")
+                cmd += ["-stream_loop", "-1", "-ss", f"{ss:.2f}", "-t", f"{total:.3f}", "-i", music]
+                af.append(f"[2:a]aresample=48000,aformat=channel_layouts=stereo,volume={MUSIC_VOLUME},afade=t=in:st=0:d=1,afade=t=out:st={max(0, total - 1.2):.2f}:d=1.2,apad=whole_dur={total:.3f}[music]"); mix.append("[music]")
             af.append("".join(mix) + f"amix=inputs={len(mix)}:duration=longest:dropout_transition=0,volume={len(mix)},alimiter=limit=0.95[a]")
             vf = "[0:v]scale=1080:1920:flags=lanczos,format=yuv420p[v]"
-            mp4 = str(OUT_DIR / "reel.mp4")
             cmd += ["-filter_complex", vf + ";" + ";".join(af), "-map", "[v]", "-map", "[a]", "-t", f"{total:.3f}", "-r", str(FPS),
                     "-c:v", "libx264", "-preset", "medium", "-crf", "19", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", mp4]
             log = open(OUT_DIR / "ffmpeg.log", "wb"); proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=log)
@@ -411,32 +529,16 @@ def render_video(story):
             proc.wait(); log.close()
     finally:
         driver.quit()
-    for j in ["sfx.raw"]:
-        try: os.remove(OUT_DIR / j)
-        except Exception: pass
     if proc.returncode != 0 or not os.path.exists(mp4) or os.path.getsize(mp4) < 10000:
         print(open(OUT_DIR / "ffmpeg.log", errors="ignore").read()[-1500:]); raise RuntimeError("Encoding failed")
     print(f"Video: {os.path.getsize(mp4)/1024/1024:.1f} MB, {total:.1f}s")
-    return mp4
+    return mp4, bool(used_images)
 
 # ============================ PUBLISH ============================
-def pick_publish_ts():
-    """Return a unix time to schedule at (exact on-time publishing), or None to publish immediately."""
-    if PUBLISH_NOW: return None
-    now = dt.datetime.now(dt.timezone.utc); slots = []
-    for d in (0, 1):
-        day = (now + dt.timedelta(days=d)).date()
-        for h in PUBLISH_HOURS_UTC: slots.append(dt.datetime.combine(day, dt.time(h, 0), tzinfo=dt.timezone.utc))
-    for s in sorted(slots):
-        delta = (s - now).total_seconds()
-        if 12 * 60 <= delta <= 100 * 60: return int(s.timestamp())   # Facebook needs at least 10 minutes lead time
-    return None
-
-def post_facebook(mp4, desc, ts):
-    data = {"description": desc, "access_token": FB_TOKEN}
-    if ts: data.update({"published": "false", "scheduled_publish_time": str(ts)})
+def post_facebook(mp4, desc):
     with open(mp4, "rb") as f:
-        r = requests.post(f"https://graph-video.facebook.com/{FB_VER}/{FB_PAGE_ID}/videos", data=data, files={"source": ("reel.mp4", f, "video/mp4")}, timeout=900)
+        r = requests.post(f"https://graph-video.facebook.com/{FB_VER}/{FB_PAGE_ID}/videos", data={"description": desc, "access_token": FB_TOKEN},
+                          files={"source": ("reel.mp4", f, "video/mp4")}, timeout=900)
     print("Facebook response:", r.status_code, r.text[:300])
     if r.status_code != 200: raise RuntimeError(f"Post failed: {r.text}")
     return r.json().get("id")
@@ -448,11 +550,12 @@ HTML_SRC = r'''<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Tech and Gaming Shorts renderer</title>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,700;12..96,800&display=block">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Montserrat:wght@700;800;900&display=block">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 <style>
   html,body{margin:0;height:100%;background:#0a0818;color:#ece9ff;font:14px system-ui,sans-serif}
   #app{display:flex;flex-direction:column;height:100%}
-  canvas{flex:1;min-height:0;width:100%;object-fit:contain;background:#0a0818}
+  canvas#c{flex:1;min-height:0;width:100%;object-fit:contain;background:#0a0818}
   #bar{display:flex;gap:10px;align-items:center;padding:8px 12px;background:#15112f}
   #bar button{background:#2a2160;color:#ece9ff;border:1px solid #4b3fa0;border-radius:6px;padding:6px 14px;font:inherit;cursor:pointer}
   #bar button:focus-visible,#seek:focus-visible{outline:2px solid #ffc93c;outline-offset:2px}
@@ -468,68 +571,103 @@ HTML_SRC = r'''<!DOCTYPE html>
 <script>
 // =====================================================================
 //  Tech and gaming Shorts renderer (portrait 720x1280)
-//  Python calls: setStory -> setVoice -> setEnv -> frameJPEG / renderAudioBase64
-//  Preview in a browser with:  news.html?demo
+//  Python calls: setStory -> setImages -> setVoice -> setEnv -> frameJPEG
+//  Browser preview: news.html?demo
 // =====================================================================
-const CW = 720, CH = 1280, FPS = 24;
+const CW = 720, CH = 1280, FPS = 24, TAU = Math.PI * 2;
 const cl = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
 const lerp = (a, b, t) => a + (b - a) * t;
 const easeOut = (t) => 1 - Math.pow(1 - t, 3);
 const easeBack = (t) => { const c = 1.70158; return 1 + (c + 1) * Math.pow(t - 1, 3) + c * Math.pow(t - 1, 2); };
+const easeInOut = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
 const hexA = (h, a) => { const n = parseInt(h.slice(1), 16); return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`; };
-const FONT = '"Bricolage Grotesque", "Arial Black", Impact, sans-serif';
-const ACC = ['#35E0FF', '#9B7BFF', '#FFC93C', '#FF6B57'];
+const FONT = '"Montserrat", "Arial Black", Impact, sans-serif';
+const EMOJI = '"Noto Color Emoji", "Apple Color Emoji", "Segoe UI Emoji", sans-serif';
 const LABELS = { NEWS: '#9B7BFF', RUMOR: '#FFC93C', LEAK: '#FF6B57', OFFICIAL: '#35E0FF', DEAL: '#4ADE80' };
+const MOODS = ['neutral', 'excited', 'smug', 'shock', 'think'];
+const PALS = [
+  { bg: ['#0C0A1E', '#1B1445'], acc: ['#35E0FF', '#9B7BFF', '#FFC93C', '#FF6B57'], hi: '#FFE14D' },
+  { bg: ['#06131F', '#0B2E3F'], acc: ['#4ADE80', '#35E0FF', '#FFD166', '#FF6B6B'], hi: '#7CFF6B' },
+  { bg: ['#1A0B14', '#3E1033'], acc: ['#FF4D8D', '#FFB84D', '#8B5CFF', '#35E0FF'], hi: '#FFD84D' },
+  { bg: ['#0E0E10', '#2A2A2E'], acc: ['#FF5A36', '#FFC93C', '#35E0FF', '#9B7BFF'], hi: '#FF9F1C' },
+  { bg: ['#071A12', '#10402B'], acc: ['#4ADE80', '#FFE14D', '#35E0FF', '#FF6B57'], hi: '#C6FF3D' },
+];
 const LEAD = 0.15, GAP = 0.12, TAIL = 0.7;
-const CAP_Y = 735;
+const LAYOUTS = {
+  panel:   { cap: 715, botS: 1.0,  botY: 700, botX: 1,   hook: [522, 64, 570], banner: 575, emoji: [625, 178] },
+  full:    { cap: 790, botS: 0.78, botY: 790, botX: 0.8, hook: [350, 64, 590], banner: 400, emoji: [620, 235] },
+  tv:      { cap: 670, botS: 1.0,  botY: 700, botX: 1,   hook: [430, 92, 500], banner: 520, emoji: [640, 150] },
+  kinetic: { cap: 700, botS: 1.15, botY: 586, botX: 0.7, hook: [0, 0, 0],      banner: 0,   emoji: [625, 178] },
+};
 
-let STORY = null, BEATS = [], TL = null, ENV = null, DURS = [];
+let STORY = null, BEATS = [], TL = null, ENV = null, DURS = [], IMGS = [], BGBLUR = null;
+let PAL = PALS[0], ACC = PAL.acc, HI = PAL.hi, PATTERN = 0, LAYOUT_REQ = 'panel', SHELL = '#EEF2FF';
 const cv = document.getElementById('c');
 const ctx = cv.getContext('2d');
-
 function rr(c, x, y, w, h, r) { c.beginPath(); c.roundRect(x, y, w, h, r); }
+function seeded(seed) { let a = (seed >>> 0) || 1; return () => { a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
 
 // ---------- story setup ----------
 const CARD_TYPES = ['headline', 'stat', 'text', 'vs'];
 function normCard(c) {
   if (!c) return null;
   let type = CARD_TYPES.includes(c.type) ? c.type : 'text';
-  const big = String(c.big || '').trim();
-  const o = { type, big, small: String(c.small || '').trim(), a: String(c.a || ''), av: String(c.av || ''), b: String(c.b || ''), bv: String(c.bv || '') };
+  const o = { type, big: String(c.big || '').trim(), small: String(c.small || '').trim(), a: String(c.a || ''), av: String(c.av || ''), b: String(c.b || ''), bv: String(c.bv || '') };
   if (type === 'vs' && !(o.a && o.av && o.b && o.bv)) o.type = type = 'text';
-  if (type !== 'vs' && !big) return null;
+  if (type !== 'vs' && !o.big) return null;
   return o;
 }
 function makeChunks(words) {
   const ch = []; let a = 0, len = 0;
   for (let j = 0; j < words.length; j++) {
     len += words[j].txt.length + 1;
-    const end = /[.,!?;:]$/.test(words[j].raw) || (j - a + 1) >= 3 || len > 20;
+    const end = /[.,!?;:]$/.test(words[j].raw) || (j - a + 1) >= 3 || len > 18;
     if (end || j === words.length - 1) { ch.push({ a, b: j }); a = j + 1; len = 0; }
   }
   return ch;
 }
+const DEFAULT_MOODS = ['shock', 'neutral', 'excited', 'smug', 'neutral', 'think', 'smug'];
 window.setStory = function (s) {
+  const rnd = seeded(s.seed || Math.floor(Math.random() * 1e9));
+  PAL = PALS[Math.floor(rnd() * PALS.length)]; PATTERN = Math.floor(rnd() * 5); ACC = PAL.acc; HI = PAL.hi;
+  LAYOUT_REQ = LAYOUTS[s.layout] ? s.layout : 'panel'; SHELL = /^#[0-9a-f]{6}$/i.test(s.shell || '') ? s.shell : '#EEF2FF'; if (R3) R3.shell.color.set(SHELL);
   const label = String(s.label || 'NEWS').toUpperCase();
   STORY = { label: LABELS[label] ? label : 'NEWS', headline: String(s.headline || ''), source: String(s.source || '').slice(0, 26) };
   let prev = null;
   BEATS = (s.beats || []).map((b, i) => {
     const say = String(b.say || '').trim();
-    let card = i === 0 ? { type: 'headline', big: STORY.headline, small: '', a: '', av: '', b: '', bv: '' } : normCard(b.card);
-    if (!card) card = prev;
-    prev = card;
+    const own = i === 0 ? null : normCard(b.card);
+    let card = i === 0 ? { type: 'headline', big: String((b.card && b.card.big) || STORY.headline), small: '', a: '', av: '', b: '', bv: '' } : own;
+    if (!card) card = prev; prev = card;
+    const mood = MOODS.includes(b.mood) ? b.mood : DEFAULT_MOODS[i % DEFAULT_MOODS.length];
+    const emoji = Array.from(String(b.emoji || '').trim())[0] || '';
     const words = say.split(/\s+/).filter(Boolean).map((r) => ({
       raw: r, txt: r.replace(/^["\u201C'\u2018]+|["\u201D\u2019']+$/g, '').replace(/[.,;:]+$/, '').toUpperCase(), t0: 0, t1: 0 }));
-    return { say, card, words, chunks: makeChunks(words) };
+    return { say, card, own: !!own || i === 0, mood, emoji, words, chunks: makeChunks(words) };
   });
   return { lines: BEATS.map((b) => b.say) };
 };
+function coverDraw(c, img, x, y, w, h, zoom, px, py) {
+  const s = Math.max(w / img.width, h / img.height) * zoom, dw = img.width * s, dh = img.height * s;
+  c.drawImage(img, x + (w - dw) / 2 + px, y + (h - dh) / 2 + py, dw, dh);
+}
+window.setImages = async function (urls) {
+  IMGS = []; BGBLUR = null;
+  const got = await Promise.all((urls || []).map((u) => new Promise((res) => { const im = new Image(); im.onload = () => res(im); im.onerror = () => res(null); im.src = u; })));
+  IMGS = got.filter(Boolean);
+  if (IMGS.length) {
+    BGBLUR = document.createElement('canvas'); BGBLUR.width = CW; BGBLUR.height = CH;
+    const b = BGBLUR.getContext('2d'); b.filter = 'blur(26px) brightness(0.65) saturate(1.2)';
+    coverDraw(b, IMGS[0], 0, 0, CW, CH, 1.3, 0, 0); b.filter = 'none'; b.fillStyle = 'rgba(8,6,24,0.5)'; b.fillRect(0, 0, CW, CH);
+  }
+  return IMGS.length;
+};
 window.setVoice = function (durs) {
-  DURS = BEATS.map((b, i) => (durs[i] > 0 ? durs[i] : Math.max(1.2, b.words.length * 0.34)));
+  DURS = BEATS.map((b, i) => (durs[i] > 0 ? durs[i] : Math.max(1.0, b.words.length * 0.32)));
   const starts = [], E = []; let t = LEAD;
   BEATS.forEach((b, i) => {
     starts.push(t); E.push(i === 0 ? 0 : t - GAP / 2);
-    const wt = b.words.map((w) => w.txt.length + 1 + (/[.,!?;:]$/.test(w.raw) ? 2.5 : 0));
+    const wt = b.words.map((w) => w.txt.length + 1 + (/[.!?]$/.test(w.raw) ? 3.5 : /[,;:]$/.test(w.raw) ? 2 : 0));
     const sum = wt.reduce((x, y) => x + y, 0) || 1; let acc = 0;
     b.words.forEach((w, j) => { w.t0 = t + DURS[i] * acc / sum; acc += wt[j]; w.t1 = t + DURS[i] * acc / sum; });
     t += DURS[i] + GAP;
@@ -540,249 +678,385 @@ window.setVoice = function (durs) {
 window.setEnv = function (arr) { ENV = arr && arr.length ? arr : null; };
 Object.defineProperty(window, 'DURATION', { get: () => (TL ? TL.total : 0) });
 
-// ---------- drawing helpers ----------
+// ---------- helpers ----------
 function wrapText(c, text, maxW) {
   const words = text.split(/\s+/), lines = []; let cur = '';
   for (const w of words) { const t = cur ? cur + ' ' + w : w; if (c.measureText(t).width > maxW && cur) { lines.push(cur); cur = w; } else cur = t; }
   if (cur) lines.push(cur);
   return lines;
 }
-function fitWrap(c, text, maxW, maxH, start, min, lh = 1.08, weight = 800) {
+function fitWrap(c, text, maxW, maxH, start, min, lh = 1.08, weight = 900) {
   let s = start;
-  for (;;) { c.font = `${weight} ${s}px ${FONT}`; const L = wrapText(c, text, maxW); if (L.length * s * lh <= maxH || s <= min) return { size: s, lines: L, lh }; s -= 4; }
+  for (;;) { c.font = `${weight} ${s}px ${FONT}`; const L = wrapText(c, text, maxW); if (L.length * s * lh <= maxH || s <= min) return { size: s, lines: L, lh }; s -= 3; }
 }
-function fit1(c, text, maxW, start, min, weight = 800) {
+function fit1(c, text, maxW, start, min, weight = 900) {
   let s = start;
-  for (;;) { c.font = `${weight} ${s}px ${FONT}`; if (c.measureText(text).width <= maxW || s <= min) return s; s -= 4; }
+  for (;;) { c.font = `${weight} ${s}px ${FONT}`; if (c.measureText(text).width <= maxW || s <= min) return s; s -= 3; }
 }
 function blob(c, x, y, r, col, a) {
   if (a <= 0.001) return;
-  const g = c.createRadialGradient(x, y, 0, x, y, r);
-  g.addColorStop(0, hexA(col, a)); g.addColorStop(1, hexA(col, 0));
+  const g = c.createRadialGradient(x, y, 0, x, y, r); g.addColorStop(0, hexA(col, a)); g.addColorStop(1, hexA(col, 0));
   c.fillStyle = g; c.fillRect(x - r, y - r, r * 2, r * 2);
 }
 function countUp(big, lt) {
   const m = /^([^0-9-]*)(-?[\d,]*\.?\d+)(.*)$/.exec(big);
   if (!m) return big;
-  const num = parseFloat(m[2].replace(/,/g, '')), dec = (m[2].split('.')[1] || '').length, k = easeOut(cl(lt / 0.9));
-  const v = num * k;
+  const num = parseFloat(m[2].replace(/,/g, '')), dec = (m[2].split('.')[1] || '').length, k = easeOut(cl(lt / 0.9)), v = num * k;
   const s = dec ? v.toFixed(dec) : (m[2].includes(',') ? Math.round(v).toLocaleString('en-US') : String(Math.round(v)));
   return m[1] + s + m[3];
 }
-
-// ---------- background ----------
-function drawBG(c, T, bi) {
-  const a = ACC[bi % 4], prev = ACC[(bi + 3) % 4];
-  const lt = T - TL.E[bi], k = easeOut(cl(lt / 0.5));
-  c.fillStyle = '#0C0A1E'; c.fillRect(0, 0, CW, CH);
-  const x1 = 140 + Math.sin(T * 0.5) * 90, y1 = 300 + Math.cos(T * 0.4) * 70;
-  blob(c, x1, y1, 430, a, 0.22 * k); blob(c, x1, y1, 430, prev, 0.22 * (1 - k));
-  blob(c, 600 + Math.cos(T * 0.45) * 80, 780 + Math.sin(T * 0.35) * 90, 470, ACC[(bi + 1) % 4], 0.14);
-  blob(c, 360, 1200, 400, '#9B7BFF', 0.2);
-  c.save(); c.strokeStyle = 'rgba(255,255,255,0.045)'; c.lineWidth = 2;
-  const off = (T * 12) % 60;
-  for (let x = 0; x <= CW; x += 60) { c.beginPath(); c.moveTo(x, 0); c.lineTo(x, CH); c.stroke(); }
-  for (let y = -60; y <= CH; y += 60) { c.beginPath(); c.moveTo(0, y + off); c.lineTo(CW, y + off); c.stroke(); }
-  c.restore();
+function mouthAt(T) {
+  if (ENV) {
+    const i = Math.round(T * FPS), g = (k) => ENV[Math.min(ENV.length - 1, Math.max(0, k))] || 0;
+    return cl(((g(i - 1) + 2 * g(i) + g(i + 1)) / 4 - 0.1) / 0.8);
+  }
+  for (let i = 0; i < BEATS.length; i++) if (TL && T >= TL.starts[i] && T <= TL.starts[i] + DURS[i]) return 0.2 + 0.6 * Math.abs(Math.sin(T * 13)) * Math.abs(Math.sin(T * 5.3));
+  return 0;
 }
 
-// ---------- top bar ----------
+// ---------- background (random palette + pattern each run) ----------
+function drawPattern(c, T, k, a) {
+  c.save(); c.strokeStyle = `rgba(255,255,255,${0.05 * a})`; c.fillStyle = `rgba(255,255,255,${0.07 * a})`; c.lineWidth = 2;
+  if (k === 0) { const off = (T * 12) % 60; for (let x = 0; x <= CW; x += 60) { c.beginPath(); c.moveTo(x, 0); c.lineTo(x, CH); c.stroke(); } for (let y = -60; y <= CH; y += 60) { c.beginPath(); c.moveTo(0, y + off); c.lineTo(CW, y + off); c.stroke(); } }
+  else if (k === 1) { const off = (T * 10) % 48; for (let x = 0; x <= CW + 48; x += 48) for (let y = -48; y <= CH; y += 48) { c.beginPath(); c.arc(x - off, y + off, 3, 0, TAU); c.fill(); } }
+  else if (k === 2) { c.lineWidth = 16; const off = (T * 24) % 80; for (let i = -CH; i < CW + 80; i += 80) { c.beginPath(); c.moveTo(i + off, 0); c.lineTo(i + off + CH * 0.6, CH); c.stroke(); } }
+  else if (k === 3) { for (let i = 0; i < 9; i++) { c.beginPath(); c.arc(360, 640, ((T * 40) % 100) + i * 100, 0, TAU); c.stroke(); } }
+  else { c.fillStyle = `rgba(255,255,255,${0.035 * a})`; for (let y = 0; y < CH; y += 8) c.fillRect(0, y, CW, 2); }
+  c.restore();
+}
+function drawBG(c, T, bi) {
+  if (BGBLUR) { c.drawImage(BGBLUR, 0, 0); drawPattern(c, T, PATTERN, 0.6); return; }
+  const g = c.createLinearGradient(0, 0, 0, CH); g.addColorStop(0, PAL.bg[0]); g.addColorStop(1, PAL.bg[1]); c.fillStyle = g; c.fillRect(0, 0, CW, CH);
+  const k = easeOut(cl((T - TL.E[bi]) / 0.5)), x1 = 140 + Math.sin(T * 0.5) * 90, y1 = 300 + Math.cos(T * 0.4) * 70;
+  blob(c, x1, y1, 430, ACC[bi % 4], 0.24 * k); blob(c, x1, y1, 430, ACC[(bi + 3) % 4], 0.24 * (1 - k));
+  blob(c, 600 + Math.cos(T * 0.45) * 80, 780 + Math.sin(T * 0.35) * 90, 470, ACC[(bi + 1) % 4], 0.16);
+  blob(c, 360, 1200, 400, ACC[2], 0.14);
+  drawPattern(c, T, PATTERN, 1);
+}
 function drawTop(c, T) {
   c.save(); c.textBaseline = 'alphabetic';
-  c.font = `800 30px ${FONT}`; const lw = c.measureText(STORY.label).width + 44;
-  c.fillStyle = LABELS[STORY.label]; rr(c, 36, 62, lw, 54, 27); c.fill();
-  c.fillStyle = '#120E2B'; c.textAlign = 'left'; c.fillText(STORY.label, 58, 99);
-  if (STORY.source) { c.font = `700 28px ${FONT}`; c.textAlign = 'right'; c.fillStyle = 'rgba(236,233,255,0.75)'; c.fillText('via ' + STORY.source, CW - 36, 99); }
-  c.fillStyle = ACC[2]; c.fillRect(0, 0, CW * cl(T / TL.total), 8);
+  c.font = `800 28px ${FONT}`; const lw = c.measureText(STORY.label).width + 44;
+  c.fillStyle = LABELS[STORY.label]; rr(c, 36, 58, lw, 52, 26); c.fill();
+  c.fillStyle = '#120E2B'; c.textAlign = 'left'; c.fillText(STORY.label, 58, 94);
+  if (STORY.source) { c.font = `700 24px ${FONT}`; c.textAlign = 'right'; c.fillStyle = 'rgba(255,255,255,0.78)'; c.fillText('via ' + STORY.source, CW - 36, 94); }
+  c.fillStyle = HI; c.fillRect(0, 0, CW * cl(T / TL.total), 8);
   c.restore();
 }
 
-// ---------- cards ----------
+// ---------- image mode ----------
+const PX = 40, PY = 120, PW = 640, PH = 430;
+function drawPanel(c, T, bi, lt, dur) {
+  const im = IMGS[bi % IMGS.length], k = cl(lt / dur), dir = bi % 2 ? 1 : -1;
+  const sc = 0.94 + 0.06 * easeBack(cl(lt / 0.35)), rot = (bi % 2 ? 1 : -1) * 0.014 * (1 - easeOut(cl(lt / 0.5)));
+  c.save(); c.translate(PX + PW / 2, PY + PH / 2); c.rotate(rot); c.scale(sc, sc);
+  c.shadowColor = 'rgba(0,0,0,0.55)'; c.shadowBlur = 30; c.shadowOffsetY = 10; c.fillStyle = '#000'; rr(c, -PW / 2, -PH / 2, PW, PH, 34); c.fill(); c.shadowColor = 'transparent';
+  c.save(); rr(c, -PW / 2, -PH / 2, PW, PH, 34); c.clip();
+  coverDraw(c, im, -PW / 2, -PH / 2, PW, PH, 1.1 + 0.12 * k, dir * (-20 + 40 * k), -10 + 20 * k);
+  const g = c.createLinearGradient(0, PH / 2 - 230, 0, PH / 2); g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(1, 'rgba(0,0,0,0.7)'); c.fillStyle = g; c.fillRect(-PW / 2, PH / 2 - 230, PW, 230);
+  c.restore();
+  c.lineWidth = 6; c.strokeStyle = '#fff'; rr(c, -PW / 2, -PH / 2, PW, PH, 34); c.stroke();
+  c.restore();
+}
+function drawHook(c, text, lt, yb = 522, x0 = 64, maxW = 570) {
+  c.save(); c.textBaseline = 'alphabetic'; c.textAlign = 'left';
+  const f = fitWrap(c, text.toUpperCase(), maxW, 190, 62, 30, 1.18, 900); c.font = `900 ${f.size}px ${FONT}`;
+  const lh = f.size * f.lh, y0 = yb - (f.lines.length - 1) * lh;
+  f.lines.forEach((l, i) => {
+    const q = easeOut(cl((lt - 0.05 - i * 0.12) / 0.3)); if (q <= 0) return;
+    const w = c.measureText(l).width, x = x0 - (1 - q) * 70; c.globalAlpha = q;
+    c.fillStyle = HI; rr(c, x - 14, y0 + i * lh - f.size * 0.86, w + 28, f.size * 1.1, 12); c.fill();
+    c.fillStyle = '#0E0B24'; c.fillText(l, x, y0 + i * lh);
+  });
+  c.restore();
+}
+function drawBanner(c, card, lt, acc, by = 575) {
+  const p = easeBack(cl(lt / 0.35)); if (p <= 0) return;
+  c.save(); c.translate(360, by); c.scale(0.7 + 0.3 * p, 0.7 + 0.3 * p); c.globalAlpha = cl(lt / 0.15);
+  c.shadowColor = 'rgba(0,0,0,0.5)'; c.shadowBlur = 24; c.shadowOffsetY = 8; c.fillStyle = acc; rr(c, -300, -58, 600, 116, 30); c.fill(); c.shadowColor = 'transparent';
+  c.fillStyle = '#0E0B24'; c.textAlign = 'center'; c.textBaseline = 'alphabetic';
+  if (card.type === 'stat') {
+    const s = fit1(c, card.big, 330, 84, 34); c.font = `900 ${s}px ${FONT}`; c.fillText(countUp(card.big, lt), -135, s * 0.36);
+    if (card.small) { const f = fitWrap(c, card.small.toUpperCase(), 250, 84, 30, 18, 1.1, 800); c.font = `800 ${f.size}px ${FONT}`; const y0 = -((f.lines.length - 1) * f.size * f.lh) / 2 + f.size * 0.34; f.lines.forEach((l, i) => c.fillText(l, 150, y0 + i * f.size * f.lh)); }
+  } else if (card.type === 'vs') {
+    [[-150, card.a, card.av], [150, card.b, card.bv]].forEach(([x, n, v]) => {
+      c.font = `800 22px ${FONT}`; c.fillText(n.toUpperCase().slice(0, 16), x, -18); const s = fit1(c, v, 230, 54, 26); c.font = `900 ${s}px ${FONT}`; c.fillText(v, x, 36);
+    });
+    c.fillStyle = '#0E0B24'; c.beginPath(); c.arc(0, 0, 25, 0, TAU); c.fill(); c.fillStyle = acc; c.font = `900 20px ${FONT}`; c.fillText('VS', 0, 7);
+  } else {
+    const s = fit1(c, card.big.toUpperCase(), 540, 66, 28); c.font = `900 ${s}px ${FONT}`; c.fillText(card.big.toUpperCase(), 0, s * 0.35);
+  }
+  c.restore();
+}
+function drawEmoji(c, e, lt, x, y) {
+  if (!e) return; const p = easeBack(cl((lt - 0.15) / 0.35)); if (p <= 0) return;
+  c.save(); c.translate(x, y); c.rotate(0.22 * (1 - 0.3 * p)); c.scale(p, p); c.font = `96px ${EMOJI}`; c.textAlign = 'center'; c.textBaseline = 'middle';
+  c.shadowColor = 'rgba(0,0,0,0.45)'; c.shadowBlur = 18; c.fillText(e, 0, 0); c.restore();
+}
+
+function kb(c, im, x, y, w, h, k, dir) { coverDraw(c, im, x, y, w, h, 1.1 + 0.12 * k, dir * (-20 + 40 * k), -10 + 20 * k); }
+function drawFull(c, T, bi, lt, dur) {
+  const im = IMGS[bi % IMGS.length], k = cl(lt / dur), dir = bi % 2 ? 1 : -1, pop = 1.06 - 0.06 * easeOut(cl(lt / 0.3));
+  c.save(); c.translate(CW / 2, CH / 2); c.scale(pop, pop); c.translate(-CW / 2, -CH / 2); kb(c, im, 0, 0, CW, CH, k, dir); c.restore();
+  let g = c.createLinearGradient(0, 0, 0, 380); g.addColorStop(0, 'rgba(0,0,0,0.65)'); g.addColorStop(1, 'rgba(0,0,0,0)'); c.fillStyle = g; c.fillRect(0, 0, CW, 380);
+  g = c.createLinearGradient(0, 620, 0, CH); g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(1, 'rgba(0,0,0,0.8)'); c.fillStyle = g; c.fillRect(0, 620, CW, CH - 620);
+}
+function drawTV(c, T, bi, lt, dur) {
+  const im = IMGS[bi % IMGS.length], k = cl(lt / dur), dir = bi % 2 ? 1 : -1, x = 60, y = 125, w = 600, h = 340;
+  c.save(); const sc = 0.95 + 0.05 * easeBack(cl(lt / 0.35)); c.translate(360, y + h / 2); c.scale(sc, sc); c.translate(-360, -(y + h / 2));
+  c.shadowColor = 'rgba(0,0,0,0.55)'; c.shadowBlur = 30; c.shadowOffsetY = 10; c.fillStyle = '#12102A'; rr(c, x, y, w, h, 30); c.fill(); c.shadowColor = 'transparent';
+  c.strokeStyle = '#2E2A70'; c.lineWidth = 8; rr(c, x, y, w, h, 30); c.stroke();
+  c.save(); rr(c, x + 18, y + 18, w - 36, h - 36, 16); c.clip(); kb(c, im, x + 18, y + 18, w - 36, h - 36, k, dir);
+  c.fillStyle = 'rgba(0,0,0,0.12)'; for (let yy = y + 18; yy < y + h - 18; yy += 4) c.fillRect(x + 18, yy, w - 36, 1.5);
+  const g = c.createLinearGradient(0, y + h - 150, 0, y + h - 18); g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(1, 'rgba(0,0,0,0.7)'); c.fillStyle = g; c.fillRect(x + 18, y + h - 150, w - 36, 132);
+  c.restore();
+  c.fillStyle = '#FF3B4E'; rr(c, x + 34, y + 32, 138, 34, 17); c.fill();
+  if (Math.floor(T * 2) % 2 === 0) { c.fillStyle = '#fff'; c.beginPath(); c.arc(x + 54, y + 49, 6, 0, TAU); c.fill(); }
+  c.fillStyle = '#fff'; c.font = `900 18px ${FONT}`; c.textAlign = 'left'; c.textBaseline = 'alphabetic'; c.fillText('TRENDING', x + 68, y + 56);
+  c.restore();
+  c.fillStyle = '#1B1850'; c.beginPath(); c.moveTo(300, y + h); c.lineTo(420, y + h); c.lineTo(440, y + h + 22); c.lineTo(280, y + h + 22); c.closePath(); c.fill();
+}
+
+// ---------- card mode (used when no topic image was found) ----------
 function drawCard(c, card, lt, acc, alpha, dy, sc) {
   c.save(); c.translate(360, 385 + dy); c.scale(sc, sc); c.globalAlpha = alpha;
   c.shadowColor = hexA(acc, 0.55); c.shadowBlur = 36; c.fillStyle = 'rgba(16,12,40,0.84)'; rr(c, -320, -235, 640, 470, 38); c.fill();
   c.shadowBlur = 0; c.lineWidth = 4; c.strokeStyle = hexA(acc, 0.9); rr(c, -320, -235, 640, 470, 38); c.stroke();
   c.textAlign = 'center'; c.textBaseline = 'alphabetic';
   if (card.type === 'headline') {
-    const f = fitWrap(c, card.big, 560, 380, 104, 48, 1.06); c.font = `800 ${f.size}px ${FONT}`;
+    const f = fitWrap(c, card.big.toUpperCase(), 560, 380, 92, 40, 1.12); c.font = `900 ${f.size}px ${FONT}`;
     const th = f.lines.length * f.size * f.lh, y0 = -th / 2 + f.size * 0.85 - 12;
     c.fillStyle = '#fff'; f.lines.forEach((l, i) => c.fillText(l, 0, y0 + i * f.size * f.lh));
-    const bw = 280 * easeOut(cl(lt / 0.6)); c.fillStyle = acc; c.fillRect(-bw / 2, y0 + (f.lines.length - 1) * f.size * f.lh + 26, bw, 10);
+    const bw = 280 * easeOut(cl(lt / 0.6)); c.fillStyle = HI; c.fillRect(-bw / 2, y0 + (f.lines.length - 1) * f.size * f.lh + 26, bw, 10);
   } else if (card.type === 'stat') {
-    const s = fit1(c, card.big, 580, 210, 70); c.font = `800 ${s}px ${FONT}`; c.fillStyle = acc;
-    c.fillText(countUp(card.big, lt), 0, card.small ? 10 : s * 0.35);
-    if (card.small) { const f = fitWrap(c, card.small, 540, 130, 46, 30, 1.12, 700); c.font = `700 ${f.size}px ${FONT}`; c.fillStyle = 'rgba(255,255,255,0.9)'; f.lines.forEach((l, i) => c.fillText(l, 0, 85 + i * f.size * f.lh)); }
+    const s = fit1(c, card.big, 580, 190, 60); c.font = `900 ${s}px ${FONT}`; c.fillStyle = acc; c.fillText(countUp(card.big, lt), 0, card.small ? 10 : s * 0.35);
+    if (card.small) { const f = fitWrap(c, card.small.toUpperCase(), 540, 130, 40, 26, 1.12, 800); c.font = `800 ${f.size}px ${FONT}`; c.fillStyle = 'rgba(255,255,255,0.9)'; f.lines.forEach((l, i) => c.fillText(l, 0, 85 + i * f.size * f.lh)); }
   } else if (card.type === 'text') {
-    const hasS = !!card.small, f = fitWrap(c, card.big, 570, hasS ? 240 : 360, 118, 50, 1.06);
-    c.font = `800 ${f.size}px ${FONT}`; const th = f.lines.length * f.size * f.lh, y0 = (hasS ? -40 : 0) - th / 2 + f.size * 0.85;
+    const hasS = !!card.small, f = fitWrap(c, card.big.toUpperCase(), 570, hasS ? 240 : 360, 104, 44, 1.1);
+    c.font = `900 ${f.size}px ${FONT}`; const th = f.lines.length * f.size * f.lh, y0 = (hasS ? -40 : 0) - th / 2 + f.size * 0.85;
     c.fillStyle = '#fff'; f.lines.forEach((l, i) => c.fillText(l, 0, y0 + i * f.size * f.lh));
-    if (hasS) { const g = fitWrap(c, card.small, 540, 110, 46, 30, 1.1, 700); c.font = `700 ${g.size}px ${FONT}`; c.fillStyle = acc; const sy = Math.min(185, y0 + (f.lines.length - 1) * f.size * f.lh + 70); g.lines.forEach((l, i) => c.fillText(l, 0, sy + i * g.size * g.lh)); }
+    if (hasS) { const g = fitWrap(c, card.small, 540, 110, 40, 26, 1.1, 700); c.font = `700 ${g.size}px ${FONT}`; c.fillStyle = acc; const sy = Math.min(185, y0 + (f.lines.length - 1) * f.size * f.lh + 70); g.lines.forEach((l, i) => c.fillText(l, 0, sy + i * g.size * g.lh)); }
   } else if (card.type === 'vs') {
-    c.font = `700 38px ${FONT}`; c.fillStyle = 'rgba(255,255,255,0.7)'; c.fillText(card.a, 0, -155);
-    let s = fit1(c, card.av, 560, 110, 50); c.font = `800 ${s}px ${FONT}`; c.fillStyle = '#fff'; c.fillText(card.av, 0, -70);
-    c.fillStyle = acc; c.beginPath(); c.arc(0, 0, 30, 0, Math.PI * 2); c.fill(); c.fillStyle = '#120E2B'; c.font = `800 28px ${FONT}`; c.fillText('VS', 0, 10);
-    c.font = `700 38px ${FONT}`; c.fillStyle = 'rgba(255,255,255,0.7)'; c.fillText(card.b, 0, 100);
-    s = fit1(c, card.bv, 560, 110, 50); c.font = `800 ${s}px ${FONT}`; c.fillStyle = '#fff'; c.fillText(card.bv, 0, 195);
+    c.font = `800 34px ${FONT}`; c.fillStyle = 'rgba(255,255,255,0.7)'; c.fillText(card.a.toUpperCase(), 0, -155);
+    let s = fit1(c, card.av, 560, 100, 44); c.font = `900 ${s}px ${FONT}`; c.fillStyle = '#fff'; c.fillText(card.av, 0, -70);
+    c.fillStyle = acc; c.beginPath(); c.arc(0, 0, 30, 0, TAU); c.fill(); c.fillStyle = '#120E2B'; c.font = `900 24px ${FONT}`; c.fillText('VS', 0, 9);
+    c.font = `800 34px ${FONT}`; c.fillStyle = 'rgba(255,255,255,0.7)'; c.fillText(card.b.toUpperCase(), 0, 100);
+    s = fit1(c, card.bv, 560, 100, 44); c.font = `900 ${s}px ${FONT}`; c.fillStyle = '#fff'; c.fillText(card.bv, 0, 195);
   }
   c.restore();
 }
 function drawCards(c, T, bi) {
   const B = BEATS[bi], lt = T - TL.E[bi], end = bi + 1 < BEATS.length ? TL.E[bi + 1] : TL.total, dur = Math.max(0.5, end - TL.E[bi]);
-  const acc = ACC[bi % 4], p = cl(lt / 0.4);
-  const same = bi > 0 && BEATS[bi - 1].card === B.card;
+  const acc = ACC[bi % 4], p = cl(lt / 0.4), same = bi > 0 && BEATS[bi - 1].card === B.card;
   if (bi > 0 && !same && lt < 0.25) { const q = lt / 0.25; drawCard(c, BEATS[bi - 1].card, 9, ACC[(bi + 3) % 4], 1 - q, -q * 70, 1); }
   if (same) { drawCard(c, B.card, lt + 5, acc, 1, 0, 1 + 0.03 * cl(lt / dur)); return; }
   drawCard(c, B.card, lt, acc, cl(lt / 0.2), (1 - easeOut(p)) * 60, (0.85 + 0.15 * easeBack(p)) * (1 + 0.03 * cl(lt / dur)));
 }
 
-// ---------- karaoke captions ----------
+// ---------- social-style captions ----------
 function drawCaptions(c, T, bi) {
   const B = BEATS[bi]; if (!B.words.length) return;
+  const capY = LY().cap;
   let wj = 0; for (let j = 0; j < B.words.length; j++) if (B.words[j].t0 <= T) wj = j;
   const ch = B.chunks.find((x) => wj >= x.a && wj <= x.b) || B.chunks[0];
-  const size = 90; c.save(); c.font = `800 ${size}px ${FONT}`; c.textBaseline = 'alphabetic'; c.textAlign = 'left';
+  c.save(); let size = 84; c.font = `900 ${size}px ${FONT}`; c.textBaseline = 'alphabetic'; c.textAlign = 'left';
+  let mw = 0; for (let i = ch.a; i <= ch.b; i++) mw = Math.max(mw, c.measureText(B.words[i].txt).width);
+  if (mw > 640) { size = Math.floor(size * 640 / mw); c.font = `900 ${size}px ${FONT}`; }
   const sp = c.measureText(' ').width, items = [];
   for (let i = ch.a; i <= ch.b; i++) items.push({ i, w: B.words[i].txt, wd: c.measureText(B.words[i].txt).width });
   const lines = []; let cur = [], cw = 0;
   for (const it of items) { const add = (cur.length ? sp : 0) + it.wd; if (cw + add > 650 && cur.length) { lines.push({ it: cur, w: cw }); cur = [it]; cw = it.wd; } else { cur.push(it); cw += add; } }
   if (cur.length) lines.push({ it: cur, w: cw });
-  const lh = size * 1.06, y0 = CAP_Y - ((lines.length - 1) * lh) / 2 + size * 0.34;
-  const csc = 0.9 + 0.1 * easeBack(cl((T - B.words[ch.a].t0) / 0.18));
-  c.translate(360, CAP_Y); c.scale(csc, csc); c.translate(-360, -CAP_Y);
+  const lh = size * 1.08, y0 = capY - ((lines.length - 1) * lh) / 2 + size * 0.34;
+  const csc = 0.88 + 0.12 * easeBack(cl((T - B.words[ch.a].t0) / 0.16));
+  c.translate(360, capY); c.scale(csc, csc); c.translate(-360, -capY);
   lines.forEach((ln, li) => {
     let x = 360 - ln.w / 2; const y = y0 + li * lh;
     ln.it.forEach((it) => {
-      const active = it.i === wj, done = it.i < wj;
-      const pop = active ? 1 + 0.14 * easeOut(cl((T - B.words[it.i].t0) / 0.12)) : 1;
-      c.save(); const cx = x + it.wd / 2, cy = y - size * 0.3; c.translate(cx, cy); c.scale(pop, pop); c.translate(-cx, -cy);
-      c.lineJoin = 'round'; c.lineWidth = size * 0.17; c.strokeStyle = '#0C0A1E'; c.strokeText(it.w, x, y);
-      c.fillStyle = active ? '#FFC93C' : done ? '#FFFFFF' : 'rgba(255,255,255,0.62)'; c.fillText(it.w, x, y);
+      const active = it.i === wj, pop = active ? 1 + 0.16 * easeOut(cl((T - B.words[it.i].t0) / 0.1)) : 1;
+      c.save(); const cx = x + it.wd / 2, cy = y - size * 0.33; c.translate(cx, cy); c.scale(pop, pop); c.translate(-cx, -cy);
+      c.lineJoin = 'round'; c.lineWidth = size * 0.2; c.strokeStyle = '#000'; c.shadowColor = 'rgba(0,0,0,0.6)'; c.shadowBlur = 14; c.shadowOffsetY = 6; c.strokeText(it.w, x, y); c.shadowColor = 'transparent';
+      c.fillStyle = active ? HI : '#FFFFFF'; c.fillText(it.w, x, y);
       c.restore(); x += it.wd + sp;
     });
   });
   c.restore();
 }
 
-// ---------- avatar ----------
-function mouthAt(T) {
-  if (ENV) {
-    const i = Math.round(T * FPS), g = (k) => ENV[Math.min(ENV.length - 1, Math.max(0, k))] || 0;
-    return cl(((g(i - 1) + 2 * g(i) + g(i + 1)) / 4 - 0.1) / 0.8);
-  }
-  for (let i = 0; i < BEATS.length; i++) if (TL && T >= TL.starts[i] && T <= TL.starts[i] + DURS[i]) return 0.15 + 0.6 * Math.abs(Math.sin(T * 13)) * Math.abs(Math.sin(T * 5.3));
-  return 0;
+// ---------- 3D robot (three.js) with 2D fallback ----------
+const FACE = document.createElement('canvas'); FACE.width = 512; FACE.height = 320; const fc = FACE.getContext('2d');
+function drawFace(mood, m, T, acc) {
+  fc.fillStyle = '#0A0920'; fc.fillRect(0, 0, 512, 320);
+  const g = fc.createRadialGradient(256, 160, 20, 256, 160, 300); g.addColorStop(0, 'rgba(46,40,120,0.6)'); g.addColorStop(1, 'rgba(10,9,32,0)'); fc.fillStyle = g; fc.fillRect(0, 0, 512, 320);
+  const ph = (T + 0.4) % 3.1, blink = ph < 0.13 ? Math.sin(ph / 0.13 * Math.PI) : 0;
+  fc.fillStyle = acc; fc.strokeStyle = acc; fc.lineCap = 'round'; fc.lineWidth = 16;
+  const ex = [150, 362], ey = 135, bg = '#0A0920';
+  const look = Math.sin(T * 0.8) * 6;
+  ex.forEach((x, k) => {
+    if (mood === 'excited') { fc.beginPath(); fc.arc(x, ey + 22, 40, Math.PI * 1.1, Math.PI * 1.9); fc.stroke(); }
+    else if (mood === 'shock') { fc.beginPath(); fc.arc(x, ey, 46 * (1 - blink * 0.8), 0, TAU); fc.fill(); fc.fillStyle = bg; fc.beginPath(); fc.arc(x + look, ey, 13, 0, TAU); fc.fill(); fc.fillStyle = acc; }
+    else if (mood === 'smug') { fc.beginPath(); fc.ellipse(x, ey, 36, 42 * (1 - blink * 0.9), 0, 0, TAU); fc.fill(); fc.fillStyle = bg; fc.fillRect(x - 44, ey - 46, 88, 46 * 0.95); fc.fillStyle = acc; fc.lineWidth = 12; fc.beginPath(); fc.moveTo(x - 40, ey - 4); fc.lineTo(x + 40, ey - 4); fc.stroke(); fc.lineWidth = 16; }
+    else if (mood === 'think') { const r = k ? 30 : 38; fc.beginPath(); fc.ellipse(x, ey - 4, r * 0.9, r * 1.1 * (1 - blink * 0.9), 0, 0, TAU); fc.fill(); fc.fillStyle = bg; fc.beginPath(); fc.arc(x + 14, ey - 16, 9, 0, TAU); fc.fill(); fc.fillStyle = acc; }
+    else { fc.beginPath(); fc.ellipse(x + look * 0.4, ey, 34, 44 * (1 - blink * 0.92), 0, 0, TAU); fc.fill(); }
+  });
+  fc.lineWidth = 12;
+  const brow = (x1, y1, x2, y2) => { fc.beginPath(); fc.moveTo(x1, y1); fc.lineTo(x2, y2); fc.stroke(); };
+  if (mood === 'excited') { brow(110, 58, 190, 52); brow(322, 52, 402, 58); }
+  else if (mood === 'shock') { brow(104, 46, 192, 36); brow(320, 36, 408, 46); }
+  else if (mood === 'smug') { brow(106, 70, 194, 52); brow(322, 38, 410, 46); }
+  else if (mood === 'think') { brow(110, 66, 190, 66); brow(322, 38, 404, 30); }
+  else if (m > 0.4) { brow(112, 62, 188, 58); brow(324, 58, 400, 62); }
+  fc.lineWidth = 14; fc.fillStyle = acc; fc.strokeStyle = acc;
+  const my = 240;
+  if (m > 0.12) { const w = 44 + m * 34, h = 8 + m * 62; fc.beginPath(); fc.ellipse(256, my, w, h / 2, 0, 0, TAU); fc.fill(); if (m > 0.4) { fc.fillStyle = '#0A0920'; fc.beginPath(); fc.ellipse(256, my + h * 0.18, w * 0.5, h * 0.2, 0, 0, TAU); fc.fill(); } }
+  else if (mood === 'excited') { fc.beginPath(); fc.arc(256, my - 24, 60, 0.15 * Math.PI, 0.85 * Math.PI); fc.stroke(); }
+  else if (mood === 'smug') { fc.beginPath(); fc.moveTo(210, my + 6); fc.quadraticCurveTo(270, my + 30, 316, my - 14); fc.stroke(); }
+  else if (mood === 'shock') { fc.beginPath(); fc.ellipse(256, my, 20, 26, 0, 0, TAU); fc.fill(); }
+  else { fc.beginPath(); fc.moveTo(214, my + 4); fc.quadraticCurveTo(256, my + 18, 298, my + 4); fc.stroke(); }
+  if (mood === 'excited' || mood === 'smug') { fc.fillStyle = 'rgba(255,110,150,0.28)'; [[84, 228], [428, 228]].forEach(([x, y]) => { fc.beginPath(); fc.ellipse(x, y, 30, 18, 0, 0, TAU); fc.fill(); }); }
+  fc.fillStyle = 'rgba(0,0,0,0.13)'; for (let y = 0; y < 320; y += 4) fc.fillRect(0, y, 512, 1);
+  fc.strokeStyle = '#2C2878'; fc.lineWidth = 14; fc.strokeRect(7, 7, 498, 306);
 }
-function drawAvatar(c, T, bi) {
-  const m = mouthAt(T), acc = ACC[bi % 4], lt = T - TL.E[bi];
-  const bob = Math.sin(T * 2.1) * 3 + m * 4, tilt = Math.sin(T * 1.3) * 0.025 + Math.sin(T * 9) * m * 0.012;
-  const ph = (T + 0.7) % 3.4, blink = ph < 0.14 ? Math.sin((ph / 0.14) * Math.PI) : 0;
-  const eb = cl(1 - lt / 0.5) * 0.8 + m * 0.35, look = Math.sin(T * 0.7) * 4;
+let R3 = null;
+function initBot() {
+  try {
+    if (typeof THREE === 'undefined') throw new Error('three.js not loaded');
+    const T3 = THREE;
+    const rd = new T3.WebGLRenderer({ alpha: true, antialias: true, preserveDrawingBuffer: true });
+    rd.setPixelRatio(1); rd.setSize(640, 640, false); rd.setClearColor(0x000000, 0); rd.outputEncoding = T3.sRGBEncoding;
+    const scene = new T3.Scene(), cam = new T3.PerspectiveCamera(32, 1, 0.1, 50); cam.position.set(0, -0.25, 6); cam.lookAt(0, -0.25, 0);
+    scene.add(new T3.AmbientLight(0xffffff, 0.62));
+    const key = new T3.DirectionalLight(0xffffff, 0.95); key.position.set(2.5, 3, 4); scene.add(key);
+    const rim = new T3.PointLight(0x35e0ff, 1.6, 12); rim.position.set(-3, 1.5, -2); scene.add(rim);
+    const glow = new T3.PointLight(0xff8a2a, 1.4, 4); glow.position.set(0, -1.1, -0.4); scene.add(glow);
+    const shell = new T3.MeshStandardMaterial({ color: 0xeef2ff, roughness: 0.28, metalness: 0.25 });
+    const dark = new T3.MeshStandardMaterial({ color: 0x1a1740, roughness: 0.5, metalness: 0.6 });
+    const accM = new T3.MeshStandardMaterial({ color: 0x35e0ff, emissive: 0x35e0ff, emissiveIntensity: 0.9, roughness: 0.4 });
+    const mesh = (g, m, x = 0, y = 0, z = 0) => { const o = new T3.Mesh(g, m); o.position.set(x, y, z); return o; };
+    const bot = new T3.Group(); scene.add(bot);
+    const body = mesh(new T3.SphereGeometry(0.55, 32, 24), shell, 0, -0.45, 0); body.scale.set(1, 1.1, 0.9); bot.add(body);
+    bot.add(mesh(new T3.BoxGeometry(0.42, 0.2, 0.06), dark, 0, -0.42, 0.49));
+    bot.add(mesh(new T3.BoxGeometry(0.3, 0.05, 0.07), accM, 0, -0.42, 0.51));
+    const head = new T3.Group(); head.position.set(0, 0.55, 0); bot.add(head);
+    const skull = mesh(new T3.SphereGeometry(0.62, 40, 28), shell); skull.scale.set(1.15, 0.95, 1); head.add(skull);
+    const tex = new T3.CanvasTexture(FACE); tex.encoding = T3.sRGBEncoding;
+    const visor = mesh(new T3.SphereGeometry(0.632, 48, 32, Math.PI / 2 - 0.78, 1.56, Math.PI / 2 - 0.52, 1.04), new T3.MeshBasicMaterial({ map: tex }));
+    visor.scale.set(1.15, 0.95, 1); head.add(visor);
+    [-1, 1].forEach((s) => {
+      const ear = mesh(new T3.CylinderGeometry(0.17, 0.17, 0.14, 24), dark, s * 0.74, 0, 0); ear.rotation.z = Math.PI / 2; head.add(ear);
+      const ring = mesh(new T3.CylinderGeometry(0.1, 0.1, 0.16, 24), accM, s * 0.74, 0, 0); ring.rotation.z = Math.PI / 2; head.add(ring);
+    });
+    const ant = new T3.Group(); ant.position.set(0, 0.58, 0); head.add(ant);
+    ant.add(mesh(new T3.CylinderGeometry(0.02, 0.02, 0.3, 8), dark, 0, 0.15, 0)); ant.add(mesh(new T3.SphereGeometry(0.07, 16, 12), accM, 0, 0.33, 0));
+    const mkArm = (s) => {
+      const sh = new T3.Group(); sh.position.set(s * 0.6, -0.2, 0); bot.add(sh);
+      sh.add(mesh(new T3.SphereGeometry(0.1, 16, 12), dark)); sh.add(mesh(new T3.CylinderGeometry(0.075, 0.065, 0.38, 16), shell, 0, -0.19, 0));
+      const el = new T3.Group(); el.position.set(0, -0.38, 0); sh.add(el);
+      el.add(mesh(new T3.SphereGeometry(0.08, 16, 12), dark)); el.add(mesh(new T3.CylinderGeometry(0.065, 0.06, 0.34, 16), shell, 0, -0.17, 0));
+      const hand = mesh(new T3.SphereGeometry(0.13, 20, 16), accM, 0, -0.4, 0); hand.scale.set(1, 0.9, 0.8); el.add(hand);
+      el.add(mesh(new T3.SphereGeometry(0.06, 12, 10), accM, s * 0.1, -0.37, 0.07));
+      return { sh, el };
+    };
+    const armR = mkArm(1), armL = mkArm(-1);
+    bot.add(mesh(new T3.BoxGeometry(0.62, 0.8, 0.3), dark, 0, -0.35, -0.55)); bot.add(mesh(new T3.BoxGeometry(0.4, 0.05, 0.04), accM, 0, -0.1, -0.71));
+    const flames = [];
+    [-1, 1].forEach((s) => {
+      bot.add(mesh(new T3.CylinderGeometry(0.1, 0.13, 0.18, 20), dark, s * 0.17, -0.82, -0.55));
+      const g = new T3.Group(); g.position.set(s * 0.17, -0.91, -0.55); bot.add(g);
+      const fm = (col, op) => new T3.MeshBasicMaterial({ color: col, transparent: true, opacity: op, blending: T3.AdditiveBlending, depthWrite: false, side: T3.DoubleSide });
+      const outer = mesh(new T3.ConeGeometry(0.12, 0.75, 16, 1, true), fm(0xff6a1a, 0.85), 0, -0.375, 0); outer.rotation.x = Math.PI; g.add(outer);
+      const inner = mesh(new T3.ConeGeometry(0.06, 0.5, 12, 1, true), fm(0xffe27a, 0.95), 0, -0.25, 0); inner.rotation.x = Math.PI; g.add(inner);
+      flames.push(g);
+    });
+    const sparks = [];
+    for (let i = 0; i < 18; i++) {
+      const sm = new T3.MeshBasicMaterial({ color: 0xffc04a, transparent: true, blending: T3.AdditiveBlending, depthWrite: false });
+      const sp = mesh(new T3.SphereGeometry(0.03, 6, 6), sm); bot.add(sp); sparks.push({ m: sp, s: i % 2 ? 1 : -1, ph: i / 18, ox: (((i * 37) % 10) / 10 - 0.5) * 0.1, oz: (((i * 13) % 7) / 7 - 0.5) * 0.1 });
+    }
+    R3 = { rd, scene, cam, bot, head, ant, armR, armL, flames, sparks, glow, rim, accM, tex, shell };
+    window._webgl = true;
+  } catch (e) { console.log('3D robot unavailable: ' + e); R3 = null; window._webgl = false; }
+}
+function poseFor(mood, t, m) {
+  let R, L;
+  if (mood === 'excited') { R = { z: 2.5 + 0.25 * Math.sin(t * 9), x: -0.1, e: -0.3 }; L = { z: -2.5 - 0.25 * Math.sin(t * 9 + 1), x: -0.1, e: -0.3 }; }
+  else if (mood === 'shock') { R = { z: 1.25, x: -0.5, e: -0.7 }; L = { z: -1.25, x: -0.5, e: -0.7 }; }
+  else if (mood === 'smug') { R = { z: 0.45 + 0.1 * Math.sin(t * 2), x: -0.25, e: -0.45 }; L = { z: -0.85, x: -0.1, e: -1.9 }; }
+  else if (mood === 'think') { R = { z: 0.3, x: -1.3, e: -2.1 }; L = { z: -0.3, x: -0.3, e: -0.4 }; }
+  else { R = { z: 0.7 + 0.45 * Math.sin(t * 3.1) + m * 0.4, x: -0.5 + 0.2 * Math.sin(t * 4), e: -0.8 - 0.4 * m }; L = { z: -0.35 - 0.2 * m, x: -0.15, e: -0.35 }; }
+  return { R, L };
+}
+function mixPose(a, b, k) { const f = (p, q) => ({ z: lerp(p.z, q.z, k), x: lerp(p.x, q.x, k), e: lerp(p.e, q.e, k) }); return { R: f(a.R, b.R), L: f(a.L, b.L) }; }
+function updateBot(T, bi, lt, m, tilt) {
+  const r = R3, B = BEATS[bi], mood = B.mood, acc = ACC[bi % 4], col = new THREE.Color(acc);
+  r.accM.color.copy(col); r.accM.emissive.copy(col); r.rim.color.copy(col);
+  const cur = poseFor(mood, lt, m), prev = bi > 0 ? poseFor(BEATS[bi - 1].mood, lt + (TL.E[bi] - TL.E[bi - 1]), m) : cur;
+  const p = mixPose(prev, cur, easeOut(cl(lt / 0.35)));
+  r.armR.sh.rotation.set(p.R.x, 0, p.R.z); r.armR.el.rotation.set(p.R.e, 0, 0);
+  r.armL.sh.rotation.set(p.L.x, 0, p.L.z); r.armL.el.rotation.set(p.L.e, 0, 0);
+  r.bot.position.y = Math.sin(T * 2.2) * 0.07; r.bot.rotation.y = Math.sin(T * 0.9) * 0.28; r.bot.rotation.z = Math.sin(T * 0.7) * 0.05 + tilt;
+  r.head.rotation.x = -m * 0.07 + Math.sin(T * 1.7) * 0.03; r.head.rotation.z = Math.sin(T * 1.1) * 0.05 + (mood === 'think' ? 0.12 : mood === 'smug' ? -0.08 : 0);
+  r.ant.rotation.z = Math.sin(T * 3) * 0.12;
+  const th = 0.8 + 0.2 * Math.sin(T * 41) + 0.12 * Math.sin(T * 27 + 1) + 0.1 * m;
+  r.flames.forEach((f, i) => f.scale.set(1 + 0.1 * Math.sin(T * 33 + i), th * (1 + 0.1 * Math.sin(T * 19 + i)), 1));
+  r.sparks.forEach((s) => { const u = (T * 1.6 + s.ph) % 1; s.m.position.set(s.s * 0.17 + s.ox * (1 + u * 3), -0.95 - u * 1.1, -0.55 + s.oz); s.m.scale.setScalar(1 - u * 0.7); s.m.material.opacity = 1 - u; });
+  r.glow.intensity = 1.1 + 0.5 * Math.sin(T * 37);
+  drawFace(mood, m, T, acc); r.tex.needsUpdate = true;
+  r.rd.render(r.scene, r.cam);
+}
+function drawAvatar2D(c, T, bi, m) {
+  const acc = ACC[bi % 4], bob = Math.sin(T * 2.1) * 3 + m * 4;
   blob(c, 360, 1010, 380, acc, 0.22);
   c.save(); c.translate(360, 1290); c.scale(0.8, 0.8); c.translate(-360, -1290);
-  // body
-  c.save(); c.translate(360, 1290); c.scale(1, 1 + Math.sin(T * 1.6) * 0.006); c.translate(-360, -1290);
-  let g = c.createLinearGradient(0, 1085, 0, 1290); g.addColorStop(0, '#3A3F8F'); g.addColorStop(1, '#232662');
-  c.fillStyle = g; c.beginPath(); c.moveTo(60, 1300); c.bezierCurveTo(70, 1140, 210, 1085, 360, 1085); c.bezierCurveTo(510, 1085, 650, 1140, 660, 1300); c.closePath(); c.fill();
-  c.fillStyle = '#1B1E52'; c.beginPath(); c.ellipse(360, 1092, 120, 38, 0, 0, Math.PI * 2); c.fill();
-  c.strokeStyle = '#E9E6FF'; c.lineWidth = 7; c.lineCap = 'round';
-  [[322, 1112, 318, 1195], [398, 1112, 402, 1195]].forEach(([a, b, x, y]) => { c.beginPath(); c.moveTo(a, b); c.lineTo(x, y); c.stroke(); });
-  c.restore();
-  // neck
-  c.fillStyle = '#C98F67'; rr(c, 322, 1015, 76, 90, 20); c.fill();
-  // head
-  c.save(); c.translate(360, 1060 + bob); c.rotate(tilt); c.translate(-360, -1060);
-  c.fillStyle = '#D79C74'; [226, 494].forEach((x) => { c.beginPath(); c.ellipse(x, 925, 20, 30, 0, 0, Math.PI * 2); c.fill(); });
-  g = c.createLinearGradient(0, 765, 0, 1065); g.addColorStop(0, '#F2C29D'); g.addColorStop(1, '#E0A57D');
-  c.fillStyle = g; c.beginPath(); c.ellipse(360, 915, 136, 150, 0, 0, Math.PI * 2); c.fill();
-  // beanie
-  c.fillStyle = '#FF6B57'; c.beginPath(); c.moveTo(222, 862); c.bezierCurveTo(214, 760, 290, 722, 360, 722); c.bezierCurveTo(430, 722, 506, 760, 498, 862); c.closePath(); c.fill();
-  c.fillStyle = '#E4513E'; rr(c, 216, 832, 288, 52, 24); c.fill();
-  // headphones
-  c.strokeStyle = '#1A1740'; c.lineWidth = 18; c.lineCap = 'round'; c.beginPath(); c.arc(360, 925, 158, Math.PI * 1.04, Math.PI * 1.96); c.stroke();
-  [192, 478].forEach((x) => { c.fillStyle = '#1A1740'; rr(c, x, 875, 50, 110, 22); c.fill(); c.save(); c.shadowColor = acc; c.shadowBlur = 14; c.strokeStyle = acc; c.lineWidth = 6; rr(c, x + 9, 892, 32, 76, 14); c.stroke(); c.restore(); });
-  // cheeks, nose
-  c.fillStyle = 'rgba(255,120,110,0.18)'; [[292, 992], [428, 992]].forEach(([x, y]) => { c.beginPath(); c.ellipse(x, y, 26, 16, 0, 0, Math.PI * 2); c.fill(); });
-  c.strokeStyle = 'rgba(150,90,60,0.85)'; c.lineWidth = 5; c.beginPath(); c.moveTo(360, 938); c.quadraticCurveTo(374, 968, 354, 972); c.stroke();
-  // eyes
-  c.fillStyle = '#1A1535';
-  [314, 406].forEach((x) => { const ry = 14 * (1 - blink * 0.92); c.beginPath(); c.ellipse(x + look * 0.5, 930, 11, Math.max(1.2, ry), 0, 0, Math.PI * 2); c.fill(); });
-  if (blink < 0.3) { c.fillStyle = '#fff'; [314, 406].forEach((x) => { c.beginPath(); c.arc(x + look * 0.5 + 3.5, 925, 3.5, 0, Math.PI * 2); c.fill(); }); }
-  // glasses
-  c.fillStyle = 'rgba(53,224,255,0.10)'; c.strokeStyle = '#16133A'; c.lineWidth = 7;
-  [272, 364].forEach((x) => { rr(c, x, 898, 84, 64, 18); c.fill(); c.stroke(); });
-  c.beginPath(); c.moveTo(356, 924); c.lineTo(364, 924); c.stroke();
-  // brows
-  c.strokeStyle = '#3A2418'; c.lineWidth = 9; c.lineCap = 'round';
-  c.beginPath(); c.moveTo(282, 883 - eb * 10); c.lineTo(344, 877 - eb * 14); c.stroke();
-  c.beginPath(); c.moveTo(376, 877 - eb * 14); c.lineTo(438, 883 - eb * 10); c.stroke();
-  // mouth
-  const w = 34 + m * 8, h = 3 + m * 32;
-  if (h < 6) { c.strokeStyle = '#7A3A2E'; c.lineWidth = 6; c.beginPath(); c.moveTo(330, 1004); c.quadraticCurveTo(362, 1022, 392, 1002); c.stroke(); }
-  else {
-    c.save(); c.beginPath(); c.ellipse(360, 1010, w, h / 2, 0, 0, Math.PI * 2); c.clip();
-    c.fillStyle = '#4A1424'; c.fillRect(300, 980, 120, 70);
-    c.fillStyle = '#E0626F'; c.beginPath(); c.ellipse(360, 1010 + h * 0.22, w * 0.55, h * 0.28, 0, 0, Math.PI * 2); c.fill();
-    c.fillStyle = '#fff'; c.fillRect(300, 1010 - h / 2, 120, Math.min(11, h * 0.35));
-    c.restore();
-    c.strokeStyle = '#7A3A2E'; c.lineWidth = 4; c.beginPath(); c.ellipse(360, 1010, w, h / 2, 0, 0, Math.PI * 2); c.stroke();
-  }
+  c.fillStyle = '#2C3080'; c.beginPath(); c.moveTo(60, 1300); c.bezierCurveTo(70, 1140, 210, 1085, 360, 1085); c.bezierCurveTo(510, 1085, 650, 1140, 660, 1300); c.closePath(); c.fill();
+  c.save(); c.translate(360, 1060 + bob); c.translate(-360, -1060);
+  c.fillStyle = '#EEF2FF'; c.beginPath(); c.ellipse(360, 915, 150, 140, 0, 0, TAU); c.fill();
+  c.fillStyle = '#0A0920'; rr(c, 235, 840, 250, 150, 50); c.fill();
+  c.fillStyle = acc; [310, 410].forEach((x) => { c.beginPath(); c.ellipse(x, 905, 16, 22, 0, 0, TAU); c.fill(); });
+  const h = 6 + m * 40; c.beginPath(); c.ellipse(360, 960, 30 + m * 10, h / 2, 0, 0, TAU); c.fill();
   c.restore(); c.restore();
+}
+const TARG = [0, -110, 100, -60, 90, 0, -90];
+function LY() { return LAYOUTS[IMGS.length ? LAYOUT_REQ : 'kinetic']; }
+function drawBot(c, T, bi) {
+  const lt = T - TL.E[bi], m = mouthAt(T);
+  const tx = TARG[bi % 7], px = bi > 0 ? TARG[(bi - 1) % 7] : 0, mv = cl(lt / 0.7);
+  const ox = lerp(px, tx, easeInOut(mv)) + Math.sin(T * 1.3) * 18, tilt = -(tx - px) * 0.0014 * Math.sin(Math.PI * mv);
+  const Y_ = LY(), sc = (1 + 0.05 * Math.sin(T * 0.6)) * Y_.botS, oy = Math.sin(T * 1.8) * 10;
+  if (R3) {
+    updateBot(T, bi, lt, m, tilt);
+    const s = 640 * sc; c.drawImage(R3.rd.domElement, 360 + ox * Y_.botX - s / 2, Y_.botY + oy - (s - 640 * Y_.botS) / 2, s, s);
+  } else drawAvatar2D(c, T, bi, m);
 }
 
 // ---------- main render ----------
 function beatAt(T) { let b = 0; for (let i = 0; i < TL.E.length; i++) if (TL.E[i] <= T) b = i; return b; }
 function render(T) {
   if (!STORY || !TL || !BEATS.length) { ctx.fillStyle = '#0C0A1E'; ctx.fillRect(0, 0, CW, CH); return; }
-  T = cl(T, 0, TL.total); const bi = beatAt(T);
-  drawBG(ctx, T, bi); drawTop(ctx, T); drawCards(ctx, T, bi); drawCaptions(ctx, T, bi); drawAvatar(ctx, T, bi);
+  T = cl(T, 0, TL.total); const bi = beatAt(T), B = BEATS[bi], lt = T - TL.E[bi];
+  const end = bi + 1 < BEATS.length ? TL.E[bi + 1] : TL.total, dur = Math.max(0.5, end - TL.E[bi]);
+  drawBG(ctx, T, bi); drawTop(ctx, T);
+  const L = IMGS.length ? LAYOUT_REQ : 'kinetic', Y_ = LAYOUTS[L];
+  if (L === 'panel') drawPanel(ctx, T, bi, lt, dur); else if (L === 'full') drawFull(ctx, T, bi, lt, dur); else if (L === 'tv') drawTV(ctx, T, bi, lt, dur); else drawCards(ctx, T, bi);
+  if (L !== 'kinetic') { if (bi === 0) drawHook(ctx, B.card.big, lt, ...Y_.hook); else if (B.own) drawBanner(ctx, B.card, lt, ACC[bi % 4], Y_.banner); }
+  drawEmoji(ctx, B.emoji, lt, Y_.emoji[0], Y_.emoji[1]);
+  drawBot(ctx, T, bi);
+  drawCaptions(ctx, T, bi);
 }
 window.frameJPEG = (T) => { render(T); return cv.toDataURL('image/jpeg', 0.92).split(',')[1]; };
 
-// ---------- sound effects (rendered offline) ----------
-window.renderAudioBase64 = async function () {
-  const sr = 48000, len = Math.ceil(TL.total * sr), oc = new OfflineAudioContext(2, len, sr);
-  const nb = oc.createBuffer(1, sr, sr), d = nb.getChannelData(0); for (let i = 0; i < sr; i++) d[i] = Math.random() * 2 - 1;
-  const master = oc.createGain(); master.gain.value = 0.9; master.connect(oc.destination);
-  const out = (node, pan) => { const p = oc.createStereoPanner(); p.pan.value = pan; node.connect(p); p.connect(master); };
-  function whoosh(t, pan) {
-    const s = oc.createBufferSource(); s.buffer = nb; s.loop = true;
-    const f = oc.createBiquadFilter(); f.type = 'bandpass'; f.Q.value = 0.9; f.frequency.setValueAtTime(400, t); f.frequency.exponentialRampToValueAtTime(3200, t + 0.28);
-    const g = oc.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.22, t + 0.06); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.32);
-    s.connect(f); f.connect(g); out(g, pan); s.start(t); s.stop(t + 0.35);
-  }
-  function tone(t, f0, f1, dur, gain, type = 'sine') {
-    const o = oc.createOscillator(); o.type = type; o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(f1, t + dur);
-    const g = oc.createGain(); g.gain.setValueAtTime(gain, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    o.connect(g); out(g, 0); o.start(t); o.stop(t + dur + 0.02);
-  }
-  TL.E.forEach((e, i) => {
-    const t = Math.max(0.01, e);
-    whoosh(t, i % 2 ? 0.3 : -0.3); tone(t + 0.06, 520, 220, 0.1, 0.25);
-    if (BEATS[i].card.type === 'stat') { tone(t + 0.45, 1318, 1318, 0.7, 0.1); tone(t + 0.45, 1975, 1975, 0.5, 0.04); }
-    if (BEATS[i].card.type === 'vs') tone(t + 0.3, 330, 330, 0.25, 0.12, 'triangle');
-  });
-  const dr = oc.createOscillator(); dr.type = 'sawtooth'; dr.frequency.value = 55;
-  const lp = oc.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 180;
-  const dg = oc.createGain(); dg.gain.setValueAtTime(0.0001, 0); dg.gain.linearRampToValueAtTime(0.015, 1); dg.gain.setValueAtTime(0.015, Math.max(1, TL.total - 1)); dg.gain.linearRampToValueAtTime(0.0001, TL.total);
-  dr.connect(lp); lp.connect(dg); out(dg, 0); dr.start(0); dr.stop(TL.total);
-  const buf = await oc.startRendering(), L = buf.getChannelData(0), R = buf.getChannelData(1), i16 = new Int16Array(len * 2);
-  for (let i = 0; i < len; i++) { i16[2 * i] = Math.max(-1, Math.min(1, L[i])) * 32767; i16[2 * i + 1] = Math.max(-1, Math.min(1, R[i])) * 32767; }
-  const u8 = new Uint8Array(i16.buffer); let s = ''; const CH_ = 0x8000;
-  for (let i = 0; i < u8.length; i += CH_) s += String.fromCharCode.apply(null, u8.subarray(i, i + CH_));
-  return btoa(s);
-};
-
 // ---------- boot + browser preview (?demo) ----------
 (async function () {
-  try { await Promise.all(['800 60px "Bricolage Grotesque"', '700 60px "Bricolage Grotesque"'].map((f) => document.fonts.load(f, 'AaZz09$%'))); await document.fonts.ready; } catch (e) {}
+  try { await Promise.all(['900 60px "Montserrat"', '800 60px "Montserrat"', '700 60px "Montserrat"'].map((f) => document.fonts.load(f, 'AaZz09$%'))); await document.fonts.ready; } catch (e) {}
   await new Promise((r) => setTimeout(r, 30));
+  initBot();
   const playBtn = document.getElementById('play'), seek = document.getElementById('seek'), timeEl = document.getElementById('time');
   if (new URLSearchParams(location.search).has('demo')) {
-    window.setStory({ label: 'RUMOR', headline: 'Demo: new 24GB graphics card leaks', source: 'Example Source', beats: [
-      { say: 'Demo: a new twenty four gig graphics card just leaked.' },
-      { say: 'The listing shows a price of nine ninety nine dollars.', card: { type: 'stat', big: '$999', small: 'leaked price' } },
-      { say: 'That would undercut last year by two hundred dollars.', card: { type: 'vs', a: 'New card', av: '$999', b: 'Last year', bv: '$1,199' } },
-      { say: 'Treat it as a rumor until the company confirms.', card: { type: 'text', big: 'Not confirmed', small: 'wait for the official launch' } } ] });
+    window.setStory({ label: 'RUMOR', headline: 'New 24 gig GPU leaks', source: 'Example Source', beats: [
+      { say: 'Your next graphics card might get way cheaper.', mood: 'shock', emoji: '\uD83D\uDE2E', card: { type: 'headline', big: 'New 24GB GPU leaks' } },
+      { say: 'A fresh leak shows a new twenty four gigabyte card.', mood: 'neutral', emoji: '\uD83D\uDC40', card: { type: 'text', big: '24GB card', small: 'leaked listing' } },
+      { say: 'The listed price, nine ninety nine dollars.', mood: 'excited', emoji: '\uD83D\uDCB8', card: { type: 'stat', big: '$999', small: 'leaked price' } },
+      { say: 'That is two hundred less than last year.', mood: 'smug', card: { type: 'vs', a: 'New', av: '$999', b: 'Last year', bv: '$1,199' } },
+      { say: 'Still a rumor though. Would you buy it?', mood: 'think', emoji: '\uD83E\uDD14', card: { type: 'text', big: 'Not confirmed' } } ] });
     window.setVoice(BEATS.map((b) => b.words.length * 0.34));
   }
   let cur = 0, playing = false, tPrev = 0;
@@ -803,25 +1077,33 @@ def main():
     Path(HTML_FILE).write_text(HTML_SRC, encoding="utf-8")
     if not GEMINI_KEY: raise RuntimeError("GEMINI_API_KEY missing")
     if not DRY and not (FB_TOKEN and FB_PAGE_ID): raise RuntimeError("FB_PAGE_TOKEN or FB_PAGE_ID missing")
-    hist = load_hist()
-    story = chosen = None
-    for cand in gather(hist)[:8]:
+    hist = load_hist(); last = hist[-1] if hist else {}
+    persona = PERSONA_PICK if PERSONA_PICK in PERSONAS else random.choice([k for k in PERSONAS if k != last.get("persona")] or list(PERSONAS))
+    fmt = FORMAT_PICK if FORMAT_PICK in FORMATS else random.choice([k for k in FORMATS if k != last.get("format")] or list(FORMATS))
+    print(f"Topic filter: {TOPIC} | Personality: {persona} | Format: {fmt}")
+    p = PERSONAS[persona]
+    CUR["kokoro"] = os.environ.get("KOKORO_VOICE") or p["kokoro"]; CUR["edge"] = os.environ.get("EDGE_VOICE") or p["edge"]
+    cands = gather(hist, TOPIC_RE)
+    if not cands and TOPIC_RE is not KW:
+        print("No fresh stories for this topic, falling back to all topics."); cands = gather(hist, KW)
+    story = chosen = img_urls = None
+    for cand in cands[:8]:
         print(f"\nTrying: {cand['title']}")
-        facts = build_facts(cand)
+        facts, urls = build_facts(cand)
         if len(facts) < 250: print("  not enough facts, skipping"); continue
-        story = make_script(cand, facts)
-        if story: chosen = cand; break
+        story = make_script(cand, facts, persona, fmt)
+        if story: chosen, img_urls = cand, urls; break
     if not story: raise RuntimeError("No usable story found")
+    story["layout"] = FORMATS[fmt]["layout"]; story["shell"] = p["shell"]
     print("\nScript:\n" + json.dumps(story, indent=2, ensure_ascii=False))
-    mp4 = render_video(story)
+    mp4, used_img = render_video(story, img_urls)
     if DRY: print("Dry run: not posting."); return
-    ts = None  # always publish immediately
-    print("Scheduling for", dt.datetime.fromtimestamp(ts, dt.timezone.utc).isoformat() if ts else "immediate publish")
     tags = " ".join(t if t.startswith("#") else "#" + t for t in story.get("hashtags", [])[:6])
-    desc = f"{story['headline']}\n\n{story.get('caption', '')}\n\nSource: {chosen['src']}\n\n{tags}".strip()
-    fb_id = post_facebook(mp4, desc, ts)
-    hist.append({"uid": chosen["uid"], "title": chosen["title"], "url": chosen["url"], "source": chosen["src"],
-                 "date": dt.datetime.utcnow().strftime("%Y-%m-%d"), "fb_id": fb_id, "publish_ts": ts})
+    credit = f"Source: {chosen['src']}" + (f"\nImage: {chosen['src']}" if used_img else "")
+    desc = f"{story['headline']}\n\n{story.get('caption', '')}\n\n{credit}\n\n{tags}".strip()
+    fb_id = post_facebook(mp4, desc)
+    hist.append({"uid": chosen["uid"], "title": chosen["title"], "url": chosen["url"], "source": chosen["src"], "persona": persona, "format": fmt,
+                 "topic": TOPIC, "date": dt.datetime.utcnow().strftime("%Y-%m-%d"), "fb_id": fb_id})
     save_hist(hist); print("Saved to posted.json. Done.")
 
 if __name__ == "__main__":
