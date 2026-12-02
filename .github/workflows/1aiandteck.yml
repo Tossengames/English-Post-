@@ -5,6 +5,21 @@ on:
     - cron: "50 13,19 * * *"   # runs 13:50 and 19:50 UTC, posts when the render finishes
   workflow_dispatch:
     inputs:
+      topic:
+        description: "Topic to post about"
+        type: choice
+        default: all
+        options: [all, tech, games, hardware, ai, consoles]
+      persona:
+        description: "Personality (auto = rotate)"
+        type: choice
+        default: auto
+        options: [auto, deadpan, hype, skeptic, explainer]
+      format:
+        description: "Video format (auto = rotate)"
+        type: choice
+        default: auto
+        options: [auto, breakdown, hot_take, three_things, quick_hit]
       dry_run:
         description: "Render only, do not post"
         type: boolean
@@ -24,10 +39,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install ffmpeg
+      - name: Install ffmpeg and emoji font
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y ffmpeg
+          sudo apt-get install -y ffmpeg fonts-noto-color-emoji
 
       - uses: actions/setup-python@v5
         with:
@@ -49,8 +64,8 @@ jobs:
         run: |
           mkdir -p ~/.cache/kokoro
           B=https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0
-          [ -f ~/.cache/kokoro/kokoro-v1.0.onnx ] || curl -fL -o ~/.cache/kokoro/kokoro-v1.0.onnx "$B/kokoro-v1.0.onnx" || echo "Kokoro failed, Edge will be used"
-          [ -f ~/.cache/kokoro/voices-v1.0.bin ]  || curl -fL -o ~/.cache/kokoro/voices-v1.0.bin  "$B/voices-v1.0.bin"  || echo "Kokoro voices failed, Edge will be used"
+          [ -f ~/.cache/kokoro/kokoro-v1.0.onnx ] || curl -fL -o ~/.cache/kokoro/kokoro-v1.0.onnx "$B/kokoro-v1.0.onnx" || echo "Kokoro failed"
+          [ -f ~/.cache/kokoro/voices-v1.0.bin ]  || curl -fL -o ~/.cache/kokoro/voices-v1.0.bin  "$B/voices-v1.0.bin"  || echo "Kokoro voices failed"
 
       - name: Download Piper (last-resort voice)
         run: |
@@ -75,6 +90,11 @@ jobs:
           FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
           FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
           DRY_RUN: ${{ inputs.dry_run }}
+          TOPIC: ${{ inputs.topic || vars.TOPIC || 'all' }}
+          PERSONA: ${{ inputs.persona || 'auto' }}
+          FORMAT: ${{ inputs.format || 'auto' }}
+          USE_IMAGES: "true"
+          TTS_ORDER: "kokoro,edge,piper"
 
       - name: Remember the posted story
         if: ${{ success() && inputs.dry_run != true }}
