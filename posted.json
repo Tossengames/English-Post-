@@ -70,6 +70,17 @@
       "topic": "games",
       "date": "2026-12-02",
       "fb_id": "1171272378631201"
+    },
+    {
+      "uid": "506640075bc515c5",
+      "title": "Claude 5-minute prompt cache vs GPT 30-minute cache: the cost of pauses",
+      "url": "https://www.requesty.ai/blog/claude-5-minute-prompt-cache",
+      "source": "requesty.ai",
+      "persona": "deadpan",
+      "format": "hot_take",
+      "topic": "all",
+      "date": "2026-12-02",
+      "fb_id": "1047055798409763"
     }
   ]
 }
