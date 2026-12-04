@@ -136,6 +136,17 @@
       "topic": "all",
       "date": "2026-12-04",
       "fb_id": "1165748802487159"
+    },
+    {
+      "uid": "555de6079aa2e15a",
+      "title": "Unmodified 748B DeepSeek-v4.1-Flash on one RTX 4090",
+      "url": "https://axel-labs.com/research/deepseek-v4-1-flash-on-one-rtx-4090",
+      "source": "axel-labs.com",
+      "persona": "skeptic",
+      "format": "breakdown",
+      "topic": "all",
+      "date": "2026-12-04",
+      "fb_id": "1788380795568707"
     }
   ]
 }
