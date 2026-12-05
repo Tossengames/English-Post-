@@ -169,6 +169,17 @@
       "topic": "all",
       "date": "2026-12-05",
       "fb_id": "1869232867562823"
+    },
+    {
+      "uid": "5a7dfd93e3800ab9",
+      "title": "Joint statement from Anthropic and OpenAI on recent advances in cryptography",
+      "url": "https://www.anthropic.com/news/joint-statement-cryptography",
+      "source": "anthropic.com",
+      "persona": "explainer",
+      "format": "breakdown",
+      "topic": "all",
+      "date": "2026-12-05",
+      "fb_id": "1476129118031561"
     }
   ]
 }
