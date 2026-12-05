@@ -1,0 +1,115 @@
+name: 🎓 Post English Teacher Short to Facebook
+
+on:
+  workflow_dispatch:
+    inputs:
+      topic:
+        description: "Lesson"
+        type: choice
+        default: random
+        options: [random, past_simple, plurals, prepositions, a_an, opposites, wh_questions]
+      action:
+        description: "Teacher action (auto = follows the lesson, anything else = repeats only that)"
+        type: choice
+        default: auto
+        options: [auto, write, talk, walk, ask, lean, sit, warn]
+      outfit:
+        description: "Outfit (blouse + trousers)"
+        type: choice
+        default: random
+        options: [random, cream_stone, navy_grey, burgundy_charcoal, sage_cream, sky_white, mustard_brown, blush_grey, black_beige, teal_charcoal, lilac_ivory]
+      audio:
+        description: "Sound: music = voice + soft music, no_music = voice + room sound, silent = nothing"
+        type: choice
+        default: music
+        options: [music, no_music, silent]
+      voice_ar:
+        description: "Arabic voice"
+        type: choice
+        default: ar-SA-ZariNeural
+        options: [ar-SA-ZariNeural, ar-EG-SalmaNeural, ar-AE-FatimaNeural, ar-SA-HamedNeural, ar-EG-ShakirNeural]
+      voice_en:
+        description: "English voice"
+        type: choice
+        default: en-US-JennyNeural
+        options: [en-US-JennyNeural, en-US-AriaNeural, en-GB-SoniaNeural, en-US-GuyNeural]
+      seed:
+        description: "Seed (empty = random, or paste one from an old log to replay it)"
+        required: false
+        default: ""
+      dry_run:
+        description: "Render only: do not post and do not remember the lesson"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "0 17 * * *"   # once a day at 17:00 UTC
+
+permissions:
+  contents: write
+
+concurrency:
+  group: teach-short
+  cancel-in-progress: false
+
+jobs:
+  post:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 9
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup ffmpeg (fast prebuilt)
+        uses: FedericoCarboni/setup-ffmpeg@v3
+
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: "3.11"
+
+      - name: Install tools (python libs, Arabic font, three.js)
+        run: |
+          pip install selenium requests edge-tts gTTS &
+          (sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends fonts-noto-core) > /dev/null 2>&1 &
+          curl -fsSL --retry 4 -o three.min.js https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js &
+          curl -fsSL --retry 4 -o fflate.min.js https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/libs/fflate.min.js &
+          curl -fsSL --retry 4 -o FBXLoader.js https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/FBXLoader.js &
+          wait
+          ls -la three.min.js fflate.min.js FBXLoader.js 3d/
+
+      - name: Render and Post to Facebook (3 minute limit)
+        timeout-minutes: 3
+        run: python3 teach_render.py
+        env:
+          FB_PAGE_TOKEN:  ${{ secrets.FB_PAGE_TOKEN }}
+          FB_PAGE_ID:     ${{ secrets.FB_PAGE_ID }}
+          FORCE_TOPIC:    ${{ inputs.topic }}
+          FORCE_ACTION:   ${{ inputs.action }}
+          FORCE_OUTFIT:   ${{ inputs.outfit }}
+          AUDIO_MODE:     ${{ inputs.audio }}
+          VOICE_AR:       ${{ inputs.voice_ar }}
+          VOICE_EN:       ${{ inputs.voice_en }}
+          FORCE_SEED:     ${{ inputs.seed }}
+          DRY_RUN:        ${{ inputs.dry_run }}
+
+      - name: Remember the posted lesson (commit posted_teach.json)
+        if: ${{ success() && inputs.dry_run != true }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add posted_teach.json || true
+          if git diff --cached --quiet; then
+            echo "Nothing new to remember."
+          else
+            git commit -m "Remember posted English lesson"
+            git pull --rebase origin "${GITHUB_REF_NAME}" || true
+            git push
+          fi
+
+      - name: Keep the preview video (dry runs only)
+        if: ${{ always() && inputs.dry_run == true }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reel-preview
+          path: out/reel.mp4
