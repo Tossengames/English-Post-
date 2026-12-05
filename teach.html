@@ -126,7 +126,7 @@ function bodyBox(obj){const bb=new THREE.Box3(),tmp=new THREE.Box3();obj.updateM
   obj.traverse(o=>{if((o.isMesh||o.isSkinnedMesh)&&o.visible&&o.geometry){if(!o.geometry.boundingBox)o.geometry.computeBoundingBox();tmp.copy(o.geometry.boundingBox).applyMatrix4(o.matrixWorld);bb.union(tmp);}});return bb;}
 let CLOTH=null;
 const MODEL_PATHS=(new URLSearchParams(location.search).get('model')?[new URLSearchParams(location.search).get('model')]:[]).concat(['3d/rp_claudia_rigged_002_u3d.fbx','3d/rp_claudia_rigged_002_ue4.fbx','3d/claudia.fbx']);
-const TEX_PATHS=['3d/rp_claudia_rigged_002_dif.jpg','3d/tex/rp_claudia_rigged_002_dif.jpg','3d/dif.jpg','3d/claudia.jpg'];
+const TEX_PATHS=['3d/tex-rp_claudia_rigged_002_dif.jpg','3d/rp_claudia_rigged_002_dif.jpg','3d/tex/rp_claudia_rigged_002_dif.jpg','3d/dif.jpg','3d/claudia.jpg'];
 const PICKED={};
 function xhr(url,type){return new Promise((res,rej)=>{const x=new XMLHttpRequest();x.open('GET',url,true);x.responseType=type;x.onload=()=>{(x.status===200||(x.status===0&&x.response))?res(x.response):rej(new Error('HTTP '+x.status+' '+url));};x.onerror=()=>rej(new Error('cannot load '+url));x.send();});}
 async function getFile(kind){
