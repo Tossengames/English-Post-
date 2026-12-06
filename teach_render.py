@@ -1,4 +1,4 @@
-# Renders the English-teacher short (Arabic + English voice), then posts it to Facebook.
+# Renders the English-teacher short (English voice = Kokoro, Arabic = on-screen text), then posts it to Facebook.
 # Whole script is budgeted to finish inside ~3 minutes.
 import os, sys, json, math, time, random, subprocess, base64, datetime, asyncio, wave, array, threading
 from pathlib import Path
@@ -12,15 +12,18 @@ OUT_W, OUT_H = 540, 960         # final video size: small but decent
 TARGET_MB = 3.0
 LIMIT_MB  = 6
 AUDIO_RATE = 24000
-MUSIC_LEN = 20.5
-SPEECH_MAX = 17.0               # spoken part must fit in this many seconds (video max is 20 s)
+MUSIC_LEN = 30.5
+SPEECH_MAX = 25.5               # spoken part must fit in this many seconds (video max is 30 s)
+VIDEO_MAX = 30.0
 HTML_FILE   = "teach.html"
 POSTED_FILE = Path("posted_teach.json")
 OUT_DIR     = Path("out"); OUT_DIR.mkdir(exist_ok=True)
 OUTFITS = ["cream_stone", "navy_grey", "burgundy_charcoal", "sage_cream", "sky_white",
            "mustard_brown", "blush_grey", "black_beige", "teal_charcoal", "lilac_ivory"]
-VOICE_AR = os.environ.get("VOICE_AR") or "ar-SA-ZariNeural"
-VOICE_EN = os.environ.get("VOICE_EN") or "en-US-JennyNeural"
+VOICE      = os.environ.get("VOICE") or "af_heart"          # Kokoro female voice
+SPEED      = float(os.environ.get("KOKORO_SPEED") or 0.88)  # slower = clearer for learners
+K_MODEL    = os.environ.get("KOKORO_MODEL", "kokoro/kokoro-v1.0.int8.onnx")
+K_VOICES   = os.environ.get("KOKORO_VOICES", "kokoro/voices-v1.0.bin")
 
 def left(): return BUDGET - (time.time() - T_START)
 def log(*a): print(f"[{time.time()-T_START:5.0f}s]", *a, flush=True)
@@ -47,37 +50,60 @@ def pick_topic(ids, hist):
   remaining = [i for i in remaining if i != last_id] or remaining
   return random.choice(remaining)
 
-# ---------------- speech (Arabic + English voices) ----------------
-def make_clips(utter, rate):
-  """one wav per (item, part); returns list of dicts with path + duration, or None on total failure"""
+# ---------------- speech (English only, Kokoro female voice) ----------------
+_kokoro = {}
+def get_kokoro():
+  if "k" in _kokoro: return _kokoro["k"]
+  k = None
+  try:
+    if os.path.exists(K_MODEL) and os.path.exists(K_VOICES):
+      from kokoro_onnx import Kokoro
+      k = Kokoro(K_MODEL, K_VOICES)
+      log("Kokoro loaded")
+    else:
+      log("Kokoro model files not found, will use the Edge voice instead")
+  except Exception as e:
+    log("Kokoro failed to load:", str(e)[:200])
+  _kokoro["k"] = k
+  return k
+
+def make_clips(utter, speed):
+  """one wav per English part (Arabic parts are only shown as text); returns list of dicts or None"""
+  import numpy as np
   jobs = []
   for it in utter:
     for pi, (lang, text) in enumerate(it["parts"]):
-      jobs.append({"item": it["idx"], "part": pi, "lang": lang, "text": text,
-                   "mp3": str(OUT_DIR / f"s_{it['idx']}_{pi}.mp3"), "wav": str(OUT_DIR / f"s_{it['idx']}_{pi}.wav")})
-  async def one(j):
-    voice = VOICE_AR if j["lang"] == "ar" else VOICE_EN
-    for attempt in range(2):
-      try:
-        import edge_tts
-        await edge_tts.Communicate(j["text"], voice, rate=f"{rate:+d}%").save(j["mp3"])
-        if os.path.getsize(j["mp3"]) > 500: return True
-      except Exception as e:
-        log("edge-tts failed:", str(e)[:120])
-    try:                                           # fallback voice
-      from gtts import gTTS
-      gTTS(j["text"], lang="ar" if j["lang"] == "ar" else "en").save(j["mp3"])
-      return os.path.getsize(j["mp3"]) > 500
+      if lang != "en": continue
+      jobs.append({"item": it["idx"], "part": pi, "text": text,
+                   "raw": str(OUT_DIR / f"s_{it['idx']}_{pi}_raw.wav"), "wav": str(OUT_DIR / f"s_{it['idx']}_{pi}.wav")})
+  K = get_kokoro()
+  if K is not None:
+    try:
+      for j in jobs:
+        samples, sr = K.create(j["text"], voice=VOICE, speed=speed, lang="en-us")
+        pcm = (np.clip(samples, -1, 1) * 32767).astype("<i2")
+        with wave.open(j["raw"], "wb") as w:
+          w.setnchannels(1); w.setsampwidth(2); w.setframerate(int(sr)); w.writeframes(pcm.tobytes())
     except Exception as e:
-      log("gTTS failed:", str(e)[:120]); return False
-  async def run():
-    return await asyncio.gather(*[one(j) for j in jobs])
-  oks = asyncio.run(run())
-  for j, ok in zip(jobs, oks):
-    if not ok: return None
-    # trim the silence at both ends and convert to a small wav
+      log("Kokoro synthesis failed:", str(e)[:200]); K = None
+  if K is None:                                   # fallback: Edge female voice (English)
+    import edge_tts
+    rate = int(round((speed - 1) * 100))
+    async def one(j):
+      mp3 = j["raw"].replace(".wav", ".mp3")
+      for attempt in range(2):
+        try:
+          await edge_tts.Communicate(j["text"], "en-US-JennyNeural", rate=f"{rate:+d}%").save(mp3)
+          if os.path.getsize(mp3) > 500:
+            subprocess.run(["ffmpeg", "-y", "-i", mp3, j["raw"]], capture_output=True); return True
+        except Exception as e:
+          log("edge-tts failed:", str(e)[:120])
+      return False
+    async def run(): return await asyncio.gather(*[one(j) for j in jobs])
+    if not all(asyncio.run(run())): return None
+  for j in jobs:
     af = "silenceremove=start_periods=1:start_threshold=-45dB,areverse,silenceremove=start_periods=1:start_threshold=-45dB,areverse"
-    subprocess.run(["ffmpeg", "-y", "-i", j["mp3"], "-af", af, "-ar", str(AUDIO_RATE), "-ac", "1", j["wav"]], capture_output=True)
+    subprocess.run(["ffmpeg", "-y", "-i", j["raw"], "-af", af, "-ar", str(AUDIO_RATE), "-ac", "1", j["wav"]], capture_output=True)
     try:
       with wave.open(j["wav"], "rb") as w: j["dur"] = w.getnframes() / w.getframerate()
     except Exception:
@@ -150,16 +176,16 @@ clips = None
 if speech_on and not silent:
   res = {}
   def work():
-    c = make_clips(info["utter"], 0)
+    c = make_clips(info["utter"], SPEED)
     if c:
-      tot = sum(j["dur"] for j in c) + .12 * len(c) + .45 * len(info["utter"])
-      if tot > SPEECH_MAX:                                   # too long for 20 s: talk a little faster
-        rate = min(35, int((tot / SPEECH_MAX - 1) * 100) + 4)
-        log(f"Speech is {tot:.1f}s, re-making {rate}% faster")
-        c2 = make_clips(info["utter"], rate)
+      tot = sum(j["dur"] for j in c) + .12 * len(c) + sum(.45 + it.get("pause", 0) for it in info["utter"])
+      if tot > SPEECH_MAX:                                   # too long for 30 s: talk a little faster
+        sp = min(1.2, SPEED * tot / SPEECH_MAX + .02)
+        log(f"Speech is {tot:.1f}s, re-making at speed {sp:.2f}")
+        c2 = make_clips(info["utter"], sp)
         if c2: c = c2
     res["c"] = c
-  th = threading.Thread(target=work); th.start(); th.join(timeout=70)
+  th = threading.Thread(target=work); th.start(); th.join(timeout=60)
   clips = res.get("c")
   log("Voices ready" if clips else "No voice audio (captions only)")
 
@@ -168,7 +194,7 @@ item_dur = []
 for it in info["utter"]:
   if clips:
     ds = [j["dur"] for j in clips if j["item"] == it["idx"]]
-    item_dur.append(sum(ds) + .12 * max(0, len(ds) - 1) + .45)
+    item_dur.append(sum(ds) + .12 * max(0, len(ds) - 1) + .45 + it.get("pause", 0))
   else:
     item_dur.append(None)
 if clips:
@@ -180,7 +206,7 @@ if clips:
     for j in [c for c in clips if c["item"] == it["idx"]]:
       j["start"] = start; start += j["dur"] + .12; last_end = start
     cursor = start
-  total = min(20.0, max(float(tl["total"]), last_end + .8))
+  total = min(VIDEO_MAX, max(float(tl["total"]), last_end + 1.0))
 else:
   total = float(info["total"])
 total = max(8.0, total)
@@ -226,7 +252,7 @@ avg = (time.time() - tb) / 3
 reserve = 38                                                   # encode tail + upload
 avail = max(20, left() - reserve)
 plan = None
-for fps, w in [(20, 540), (15, 540), (15, 432), (12, 432), (12, 360), (10, 324)]:
+for fps, w in [(15, 540), (12, 540), (12, 432), (10, 432), (10, 360), (8, 324)]:
   est = avg * (w / 540.0) ** 2 * total * fps
   plan = (fps, w)
   if est <= avail: break
@@ -268,9 +294,9 @@ elif music_ok:
   parts.append(f"[mu]alimiter=limit=0.95,apad=whole_dur={total:.3f}[a]")
 if parts:
   cmd += ["-filter_complex", f"[0:v]{vf}[v];" + ";".join(parts), "-map", "[v]", "-map", "[a]",
-          "-t", f"{total:.3f}", "-r", str(FPS)] + venc + ["-c:a", "aac", "-b:a", "96k", "-ar", "44100", "-movflags", "+faststart", final_mp4]
+          "-t", f"{total:.3f}", "-r", "24"] + venc + ["-c:a", "aac", "-b:a", "96k", "-ar", "44100", "-movflags", "+faststart", final_mp4]
 else:
-  cmd += ["-vf", vf, "-t", f"{total:.3f}", "-r", str(FPS)] + venc + ["-an", "-movflags", "+faststart", final_mp4]
+  cmd += ["-vf", vf, "-t", f"{total:.3f}", "-r", "24"] + venc + ["-an", "-movflags", "+faststart", final_mp4]
 flog = open(OUT_DIR / "ffmpeg.log", "wb")
 proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=flog)
 nframes = int(math.ceil(total * FPS))
