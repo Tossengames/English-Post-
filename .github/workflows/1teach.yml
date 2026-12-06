@@ -7,7 +7,7 @@ on:
         description: "Lesson"
         type: choice
         default: random
-        options: [random, past_simple, plurals, prepositions, a_an, opposites, wh_questions]
+        options: [random, greetings, introduce, cafe, directions, shopping, polite]
       action:
         description: "Teacher action (auto = follows the lesson, anything else = repeats only that)"
         type: choice
@@ -23,16 +23,11 @@ on:
         type: choice
         default: music
         options: [music, no_music, silent]
-      voice_ar:
-        description: "Arabic voice"
+      voice:
+        description: "Teacher voice (Kokoro, English, female)"
         type: choice
-        default: ar-SA-ZariNeural
-        options: [ar-SA-ZariNeural, ar-EG-SalmaNeural, ar-AE-FatimaNeural, ar-SA-HamedNeural, ar-EG-ShakirNeural]
-      voice_en:
-        description: "English voice"
-        type: choice
-        default: en-US-JennyNeural
-        options: [en-US-JennyNeural, en-US-AriaNeural, en-GB-SoniaNeural, en-US-GuyNeural]
+        default: af_heart
+        options: [af_heart, af_bella, af_nicole, af_sarah, af_sky, bf_emma]
       seed:
         description: "Seed (empty = random, or paste one from an old log to replay it)"
         required: false
@@ -68,10 +63,26 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install tools (python libs, Arabic font, three.js)
+      - name: Cache Kokoro voice model
+        id: kcache
+        uses: actions/cache@v4
+        with:
+          path: kokoro
+          key: kokoro-v1.0-int8
+
+      - name: Download Kokoro voice model (first run only)
+        if: steps.kcache.outputs.cache-hit != 'true'
+        continue-on-error: true
         run: |
-          pip install selenium requests edge-tts gTTS &
-          (sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends fonts-noto-core) > /dev/null 2>&1 &
+          mkdir -p kokoro
+          curl -fsSL --retry 4 -o kokoro/kokoro-v1.0.int8.onnx https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.int8.onnx
+          curl -fsSL --retry 4 -o kokoro/voices-v1.0.bin https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin
+          ls -la kokoro
+
+      - name: Install tools (python libs, Arabic font, espeak, three.js)
+        run: |
+          pip install selenium requests numpy kokoro-onnx edge-tts &
+          (sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends fonts-noto-core espeak-ng) > /dev/null 2>&1 &
           curl -fsSL --retry 4 -o three.min.js https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js &
           curl -fsSL --retry 4 -o fflate.min.js https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/libs/fflate.min.js &
           curl -fsSL --retry 4 -o FBXLoader.js https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/FBXLoader.js &
@@ -88,8 +99,7 @@ jobs:
           FORCE_ACTION:   ${{ inputs.action }}
           FORCE_OUTFIT:   ${{ inputs.outfit }}
           AUDIO_MODE:     ${{ inputs.audio }}
-          VOICE_AR:       ${{ inputs.voice_ar }}
-          VOICE_EN:       ${{ inputs.voice_en }}
+          VOICE:          ${{ inputs.voice }}
           FORCE_SEED:     ${{ inputs.seed }}
           DRY_RUN:        ${{ inputs.dry_run }}
 
