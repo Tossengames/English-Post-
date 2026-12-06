@@ -1,4 +1,4 @@
-# Renders the English-teacher short (English voice = Kokoro, Arabic = on-screen text), then posts it to Facebook.
+# Renders the English-teacher short (English voice, Arabic = on-screen text), then posts it to Facebook.
 # Whole script is budgeted to finish inside ~3 minutes.
 import os, sys, json, math, time, random, subprocess, base64, datetime, asyncio, wave, array, threading
 from pathlib import Path
@@ -20,8 +20,10 @@ POSTED_FILE = Path("posted_teach.json")
 OUT_DIR     = Path("out"); OUT_DIR.mkdir(exist_ok=True)
 OUTFITS = ["cream_stone", "navy_grey", "burgundy_charcoal", "sage_cream", "sky_white",
            "mustard_brown", "blush_grey", "black_beige", "teal_charcoal", "lilac_ivory"]
-VOICE      = os.environ.get("VOICE") or "af_heart"          # Kokoro female voice
-SPEED      = float(os.environ.get("KOKORO_SPEED") or 0.88)  # slower = clearer for learners
+VOICE      = os.environ.get("VOICE") or "en-US-AvaNeural"   # Edge neural voice (en-*), or a Kokoro voice (af_*, bf_*)
+EDGE_BASE  = 0.96     # a touch slower than normal: natural but clear for learners
+KOKORO_BASE = 0.92
+SLOW       = 0.93     # the sentence to learn is spoken a little slower than the lead-in
 K_MODEL    = os.environ.get("KOKORO_MODEL", "kokoro/kokoro-v1.0.int8.onnx")
 K_VOICES   = os.environ.get("KOKORO_VOICES", "kokoro/voices-v1.0.bin")
 
@@ -67,40 +69,57 @@ def get_kokoro():
   _kokoro["k"] = k
   return k
 
-def make_clips(utter, speed):
+def make_clips(utter, mult):
   """one wav per English part (Arabic parts are only shown as text); returns list of dicts or None"""
   import numpy as np
   jobs = []
   for it in utter:
-    for pi, (lang, text) in enumerate(it["parts"]):
-      if lang != "en": continue
-      jobs.append({"item": it["idx"], "part": pi, "text": text,
+    ps = it["parts"]
+    for pi, p in enumerate(ps):
+      if p[0] != "en": continue
+      jobs.append({"item": it["idx"], "part": pi, "text": p[1], "slow": bool(len(p) > 2 and p[2]),
                    "raw": str(OUT_DIR / f"s_{it['idx']}_{pi}_raw.wav"), "wav": str(OUT_DIR / f"s_{it['idx']}_{pi}.wav")})
-  K = get_kokoro()
-  if K is not None:
+  # gap after each clip: a little longer before the sentence that is being taught
+  for k, j in enumerate(jobs):
+    nxt = jobs[k + 1] if k + 1 < len(jobs) and jobs[k + 1]["item"] == j["item"] else None
+    j["gap"] = (0.32 if nxt["slow"] else 0.14) if nxt else 0.0
+
+  def kokoro():
+    K = get_kokoro()
+    if K is None: return False
+    v = VOICE if VOICE[:3] in ("af_", "bf_") else "af_heart"
     try:
       for j in jobs:
-        samples, sr = K.create(j["text"], voice=VOICE, speed=speed, lang="en-us")
+        sp = max(0.6, min(1.35, KOKORO_BASE * mult * (SLOW if j["slow"] else 1)))
+        samples, sr = K.create(j["text"], voice=v, speed=sp, lang="en-us")
         pcm = (np.clip(samples, -1, 1) * 32767).astype("<i2")
         with wave.open(j["raw"], "wb") as w:
           w.setnchannels(1); w.setsampwidth(2); w.setframerate(int(sr)); w.writeframes(pcm.tobytes())
+      return True
     except Exception as e:
-      log("Kokoro synthesis failed:", str(e)[:200]); K = None
-  if K is None:                                   # fallback: Edge female voice (English)
-    import edge_tts
-    rate = int(round((speed - 1) * 100))
+      log("Kokoro synthesis failed:", str(e)[:200]); return False
+
+  def edge():
+    try: import edge_tts
+    except Exception as e:
+      log("edge-tts missing:", e); return False
+    voice = VOICE if VOICE[:3] in ("en-",) else "en-US-AvaNeural"
     async def one(j):
       mp3 = j["raw"].replace(".wav", ".mp3")
-      for attempt in range(2):
+      rate = int(round((EDGE_BASE * mult * (SLOW if j["slow"] else 1) - 1) * 100))
+      for attempt in range(3):
         try:
-          await edge_tts.Communicate(j["text"], "en-US-JennyNeural", rate=f"{rate:+d}%").save(mp3)
+          await edge_tts.Communicate(j["text"], voice, rate=f"{rate:+d}%").save(mp3)
           if os.path.getsize(mp3) > 500:
             subprocess.run(["ffmpeg", "-y", "-i", mp3, j["raw"]], capture_output=True); return True
         except Exception as e:
-          log("edge-tts failed:", str(e)[:120])
+          log("edge-tts failed:", str(e)[:140])
       return False
     async def run(): return await asyncio.gather(*[one(j) for j in jobs])
-    if not all(asyncio.run(run())): return None
+    return all(asyncio.run(run()))
+
+  order = [kokoro, edge] if VOICE[:3] in ("af_", "bf_") else [edge, kokoro]
+  if not any(f() for f in order): return None
   for j in jobs:
     af = "silenceremove=start_periods=1:start_threshold=-45dB,areverse,silenceremove=start_periods=1:start_threshold=-45dB,areverse"
     subprocess.run(["ffmpeg", "-y", "-i", j["raw"], "-af", af, "-ar", str(AUDIO_RATE), "-ac", "1", j["wav"]], capture_output=True)
@@ -110,6 +129,9 @@ def make_clips(utter, speed):
       return None
     if j["dur"] < .05: return None
   return jobs
+
+def speech_len(c, utter):
+  return sum(j["dur"] + j["gap"] for j in c) + sum(.45 + it.get("pause", 0) for it in utter)
 
 # ---------------- start ----------------
 today = datetime.datetime.utcnow().strftime("%Y-%m-%d")
@@ -176,14 +198,15 @@ clips = None
 if speech_on and not silent:
   res = {}
   def work():
-    c = make_clips(info["utter"], SPEED)
+    c = make_clips(info["utter"], 1.0)
     if c:
-      tot = sum(j["dur"] for j in c) + .12 * len(c) + sum(.45 + it.get("pause", 0) for it in info["utter"])
+      tot = speech_len(c, info["utter"])
       if tot > SPEECH_MAX:                                   # too long for 30 s: talk a little faster
-        sp = min(1.2, SPEED * tot / SPEECH_MAX + .02)
-        log(f"Speech is {tot:.1f}s, re-making at speed {sp:.2f}")
-        c2 = make_clips(info["utter"], sp)
+        m = min(1.25, tot / SPEECH_MAX + .02)
+        log(f"Speech is {tot:.1f}s, re-making {int((m-1)*100)}% faster")
+        c2 = make_clips(info["utter"], m)
         if c2: c = c2
+      log(f"Speech length {speech_len(c, info['utter']):.1f}s")
     res["c"] = c
   th = threading.Thread(target=work); th.start(); th.join(timeout=60)
   clips = res.get("c")
@@ -194,7 +217,8 @@ item_dur = []
 for it in info["utter"]:
   if clips:
     ds = [j["dur"] for j in clips if j["item"] == it["idx"]]
-    item_dur.append(sum(ds) + .12 * max(0, len(ds) - 1) + .45 + it.get("pause", 0))
+    cs = [j for j in clips if j["item"] == it["idx"]]
+    item_dur.append(sum(j["dur"] + j["gap"] for j in cs) + .45 + it.get("pause", 0))
   else:
     item_dur.append(None)
 if clips:
@@ -204,7 +228,7 @@ if clips:
   for it in info["utter"]:
     start = max(sched.get(it["idx"], cursor) + .15, cursor)
     for j in [c for c in clips if c["item"] == it["idx"]]:
-      j["start"] = start; start += j["dur"] + .12; last_end = start
+      j["start"] = start; start += j["dur"]; last_end = start; start += j["gap"]
     cursor = start
   total = min(VIDEO_MAX, max(float(tl["total"]), last_end + 1.0))
 else:
