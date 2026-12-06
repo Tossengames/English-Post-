@@ -7,6 +7,14 @@
       "fb_id": "29573626328987489",
       "variant": "Teal + charcoal/lesson",
       "seed": 1165409862
+    },
+    {
+      "id": "directions",
+      "kind": "classroom",
+      "date": "2026-12-06",
+      "fb_id": "1149268037954315",
+      "variant": "Black + beige/lesson",
+      "seed": 329276301
     }
   ]
 }
