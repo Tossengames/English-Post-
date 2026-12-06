@@ -15,6 +15,14 @@
       "fb_id": "1149268037954315",
       "variant": "Black + beige/lesson",
       "seed": 329276301
+    },
+    {
+      "id": "restaurant",
+      "kind": "classroom",
+      "date": "2026-12-06",
+      "fb_id": "1426544876216970",
+      "variant": "Burgundy + charcoal/lesson",
+      "seed": 572676931
     }
   ]
 }
