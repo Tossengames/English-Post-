@@ -266,47 +266,46 @@ Object.keys(GE).forEach(k=>{const o=document.createElement('option');o.value=k;o
 // ---------------- lessons (this JSON is what AI will write later) ----------------
 // segs = coloured pieces of one board line. act: write (goes to the board) | talk | ask (next to the student) | cta (ending)
 const T=(a,c)=>[a,c];const GR='#16a34a',RD='#e11d48',BL='#2563eb',PU='#7c3aed',OR='#ea580c',GY='#555555';
-const AR_CTA=[['ar','اكتب إجابتك في التعليقات! وإذا أخطأت، سأعاقبك!']];
+const AR_CTA=[['en','Write your answer in the comments! And if you are wrong... I will punish you!'],['ar','اكتب إجابتك في التعليقات! وإذا أخطأت، سأعاقبك!']];
 const TT=(x,y,s,c,extra)=>Object.assign({segs:[T(x,c||GY)],x:.5,y:y,size:s||52},extra||{});
+// short practical lesson: title, 2 phrases (English spoken slowly + Arabic on screen), repeat, quiz, call to action
+function mkLesson(id,name,ar,col,p1,p2,rep,quiz){
+  const one=(p,y,pre,arPre)=>({act:'write',parts:[['en',p.say||(pre+p.en)],['ar',p.cap||(arPre+p.ar)]],lines:[{segs:p.segs,x:.5,y:y,size:44},TT(p.ar,y+.13,38,OR,{rtl:1})]});
+  return {id:id,name:name,ar:ar,items:[
+    {act:'write',parts:[['en','Hello everyone! Today: '+name+'.'],['ar','مرحباً بالجميع! اليوم: '+ar]],lines:[TT(name,.14,60,col[0],{ul:col[1]}),TT(ar,.30,46,OR,{rtl:1})]},
+    one(p1,.46,'Say: ','قل: '),
+    one(p2,.74,'And: ','ثم: '),
+    {act:'talk',pause:1.4,parts:[['en','Now repeat after me. '+rep.en],['ar','كرر خلفي: '+rep.ar]]},
+    {act:'ask',pause:.8,parts:[['en','Quiz time! '+quiz.en],['ar','اختبار! '+quiz.ar]]},
+    {act:'cta',parts:AR_CTA}]};
+}
 const LESSONS=[
- {id:'past_simple',name:'Past Simple',ar:'الماضي البسيط',items:[
-  {act:'write',parts:[['ar','مرحباً! اليوم نتعلم'],['en','Past Simple'],['ar','الماضي البسيط']],lines:[TT('Past Simple',.14,66,'#1d4ed8',{ul:'#f59e0b'}),TT('الماضي البسيط',.30,50,OR,{rtl:1})]},
-  {act:'write',parts:[['ar','للأفعال العادية، أضف'],['en','E D']],lines:[{segs:[T('walk',GR),T('  →  ',GY),T('walk',GR),T('ed',RD)],x:.5,y:.46,size:52},{segs:[T('play',GR),T('  →  ',GY),T('play',GR),T('ed',RD)],x:.5,y:.60,size:52}]},
-  {act:'write',parts:[['ar','أما الأفعال الشاذة فتتغير!'],['en','go, went']],lines:[{segs:[T('go',GR),T('  →  ',GY),T('went',PU)],x:.5,y:.74,size:52},{segs:[T('eat',GR),T('  →  ',GY),T('?',OR)],x:.5,y:.89,size:52}]},
-  {act:'ask',parts:[['ar','ما هو ماضي الفعل'],['en','eat?']]},
-  {act:'cta',parts:AR_CTA}]},
- {id:'plurals',name:'Plurals',ar:'الجمع',items:[
-  {act:'write',parts:[['ar','أهلاً! اليوم نتعلم'],['en','Plurals'],['ar','الجمع']],lines:[TT('Plurals',.14,66,PU,{ul:'#22c55e'}),TT('الجمع',.30,50,OR,{rtl:1})]},
-  {act:'write',parts:[['ar','للجمع، أضف'],['en','S'],['ar','أو'],['en','E S']],lines:[{segs:[T('one ',GY),T('cat',BL),T('  →  two ',GY),T('cat',BL),T('s',RD)],x:.5,y:.46,size:46},{segs:[T('one ',GY),T('box',BL),T('  →  two ',GY),T('box',BL),T('es',RD)],x:.5,y:.60,size:46}]},
-  {act:'write',parts:[['ar','وبعض الكلمات خاصة، مثل'],['en','child, children']],lines:[{segs:[T('one child  →  two ',GY),T('children',OR)],x:.5,y:.74,size:46},{segs:[T('one man  →  two ',GY),T('?',RD)],x:.5,y:.89,size:46}]},
-  {act:'ask',parts:[['ar','ما جمع كلمة'],['en','man?']]},
-  {act:'cta',parts:AR_CTA}]},
- {id:'prepositions',name:'In, On, Under',ar:'حروف الجر',items:[
-  {act:'write',parts:[['ar','مرحباً! اليوم نتعلم'],['en','In, On, Under'],['ar','حروف الجر']],lines:[TT('In   On   Under',.14,62,BL,{ul:'#ef4444'}),TT('حروف الجر',.30,50,OR,{rtl:1})]},
-  {act:'write',parts:[['en','On'],['ar','تعني فوق، و'],['en','In'],['ar','تعني داخل']],lines:[{segs:[T('The cat is ',GY),T('ON',RD),T(' the box.',GY)],x:.5,y:.46,size:46},{segs:[T('The cat is ',GY),T('IN',GR),T(' the box.',GY)],x:.5,y:.60,size:46}]},
-  {act:'write',parts:[['en','Under'],['ar','تعني تحت']],lines:[{segs:[T('The cat is ',GY),T('UNDER',PU),T(' the table.',GY)],x:.5,y:.74,size:46},{segs:[T('The cat is ',GY),T('?',OR),T(' the bed.',GY)],x:.5,y:.89,size:46}]},
-  {act:'ask',parts:[['ar','أين القطة؟ اختر'],['en','in, on, or under']]},
-  {act:'cta',parts:AR_CTA}]},
- {id:'a_an',name:'A or An?',ar:'a و an',items:[
-  {act:'write',parts:[['ar','أهلاً! اليوم نتعلم الفرق بين'],['en','A and An']],lines:[TT('A  or  An?',.14,66,'#1d4ed8',{ul:'#ef4444'}),TT('متى نستخدم a و an؟',.30,46,OR,{rtl:1})]},
-  {act:'write',parts:[['en','A'],['ar','قبل الأصوات الساكنة'],['en','cat, book']],lines:[{segs:[T('a ',RD),T('cat',BL)],x:.3,y:.46,size:52},{segs:[T('a ',RD),T('book',BL)],x:.7,y:.46,size:52},{segs:[T('a ',RD),T('table',BL)],x:.5,y:.60,size:52}]},
-  {act:'write',parts:[['en','An'],['ar','قبل الأصوات المتحركة'],['en','apple, egg']],lines:[{segs:[T('an ',GR),T('apple',BL)],x:.3,y:.74,size:52},{segs:[T('an ',GR),T('egg',BL)],x:.7,y:.74,size:52},{segs:[T('___ ',OR),T('umbrella',BL)],x:.5,y:.89,size:52}]},
-  {act:'ask',parts:[['ar','ماذا نقول قبل'],['en','umbrella?']]},
-  {act:'cta',parts:AR_CTA}]},
- {id:'opposites',name:'Opposites',ar:'الأضداد',items:[
-  {act:'write',parts:[['ar','مرحباً! اليوم نتعلم'],['en','Opposites'],['ar','الأضداد']],lines:[TT('Opposites',.14,66,PU,{ul:'#f59e0b'}),TT('الأضداد',.30,50,OR,{rtl:1})]},
-  {act:'write',parts:[['en','Big, small. Hot, cold.'],['ar','هذه أضداد']],lines:[{segs:[T('big',BL),T('  ↔  ',GY),T('small',RD)],x:.5,y:.46,size:52},{segs:[T('hot',RD),T('  ↔  ',GY),T('cold',BL)],x:.5,y:.60,size:52}]},
-  {act:'write',parts:[['en','Fast, slow.'],['ar','والآن فكر معي']],lines:[{segs:[T('fast',GR),T('  ↔  ',GY),T('slow',OR)],x:.5,y:.74,size:52},{segs:[T('happy',GR),T('  ↔  ',GY),T('?',OR)],x:.5,y:.89,size:52}]},
-  {act:'ask',parts:[['ar','ما عكس كلمة'],['en','happy?']]},
-  {act:'cta',parts:AR_CTA}]},
- {id:'wh_questions',name:'Question Words',ar:'أدوات الاستفهام',items:[
-  {act:'write',parts:[['ar','أهلاً! اليوم نتعلم'],['en','Question Words'],['ar','أدوات الاستفهام']],lines:[TT('Question Words',.14,60,'#1d4ed8',{ul:'#22c55e'}),TT('أدوات الاستفهام',.30,50,OR,{rtl:1})]},
-  {act:'write',parts:[['en','What'],['ar','للأشياء، و'],['en','Where'],['ar','للأماكن']],lines:[{segs:[T('What',RD),T('  →  things',GY)],x:.5,y:.46,size:52},{segs:[T('Where',GR),T('  →  places',GY)],x:.5,y:.60,size:52}]},
-  {act:'write',parts:[['en','When'],['ar','للزمن']],lines:[{segs:[T('When',PU),T('  →  time',GY)],x:.5,y:.74,size:52},{segs:[T('Where',GR),T(' is the cat?',GY)],x:.5,y:.89,size:52}]},
-  {act:'ask',parts:[['ar','أي كلمة نسأل بها عن المكان؟']]},
-  {act:'cta',parts:AR_CTA}]}
+ mkLesson('greetings','Greetings','التحيات',['#1d4ed8','#f59e0b'],
+  {segs:[T('Hello! ',BL),T('How are you?',GR)],en:'Hello! How are you?',ar:'مرحباً! كيف حالك؟'},
+  {segs:[T("I'm fine, ",PU),T('thank you.',RD)],en:"I'm fine, thank you.",ar:'أنا بخير، شكراً لك'},
+  {en:'How are you?',ar:'كيف حالك؟'},{en:'How do you answer: How are you?',ar:'كيف تجيب على: How are you؟'}),
+ mkLesson('introduce','About Me','تعريف بالنفس',[PU,'#22c55e'],
+  {segs:[T('My name is ',GY),T('Sara.',BL)],en:'My name is Sara.',ar:'اسمي سارة'},
+  {segs:[T('I am from ',GY),T('Egypt.',GR)],en:'I am from Egypt.',ar:'أنا من مصر'},
+  {en:'My name is Sara.',ar:'اسمي سارة'},{en:'How do you say your name in English?',ar:'كيف تقول اسمك بالإنجليزية؟'}),
+ mkLesson('cafe','At the Café','في المقهى',['#b45309','#f59e0b'],
+  {segs:[T('Can I have ',GY),T('a coffee',BL),T(', please?',RD)],en:'Can I have a coffee, please?',ar:'هل يمكنني الحصول على قهوة، من فضلك؟'},
+  {segs:[T('How much ',GR),T('is it?',GY)],en:'How much is it?',ar:'كم السعر؟'},
+  {en:'How much is it?',ar:'كم السعر؟'},{en:'How do you ask for the price?',ar:'كيف تسأل عن السعر؟'}),
+ mkLesson('directions','Directions','الاتجاهات',[BL,'#ef4444'],
+  {segs:[T('Excuse me, ',RD),T('where is the station?',BL)],en:'Excuse me, where is the station?',ar:'عفواً، أين المحطة؟'},
+  {segs:[T('Turn ',GY),T('left',GR),T(', then go ',GY),T('straight.',PU)],en:'Turn left, then go straight.',ar:'انعطف يساراً، ثم امشِ مباشرة'},
+  {en:'Turn left.',ar:'انعطف يساراً'},{en:'How do you ask: where is the station?',ar:'كيف تسأل: أين المحطة؟'}),
+ mkLesson('shopping','Shopping','التسوق',[GR,'#f59e0b'],
+  {segs:[T('How much ',GR),T('is this?',GY)],en:'How much is this?',ar:'بكم هذا؟'},
+  {segs:[T("It's too ",GY),T('expensive.',RD)],en:"It's too expensive.",ar:'إنه غالٍ جداً'},
+  {en:"It's too expensive.",ar:'إنه غالٍ جداً'},{en:'How do you ask the price of this shirt?',ar:'كيف تسأل عن سعر هذا القميص؟'}),
+ mkLesson('polite','Polite Words','كلمات مهذبة',[PU,'#f59e0b'],
+  {segs:[T('Please',BL)],en:'Please',ar:'من فضلك',say:'Please. Use it when you ask for something.',cap:'Please تعني: من فضلك'},
+  {segs:[T('Thank you',GR)],en:'Thank you',ar:'شكراً لك',say:'Thank you. Use it when someone helps you.',cap:'Thank you تعني: شكراً لك'},
+  {en:'Please. Thank you.',ar:'من فضلك. شكراً لك'},{en:'What do we say to get attention politely?',ar:'ماذا نقول لجذب الانتباه بأدب؟'})
 ];
-const estD=it=>it.parts.reduce((a,p)=>a+(p[0]==='ar'?p[1].length*.085:p[1].length*.07)+.15,0)+.5;
+const estD=it=>it.parts.reduce((a,p)=>a+(p[0]==='en'?p[1].length*.075+.15:0),0)+.5+(it.pause||0);
 function mkR(seed){let a=0;for(const c of String(seed))a=(Math.imul(a,31)+c.charCodeAt(0))|0;return()=>{a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
 let STEPS=[],START={x:0,z:-3.8,yaw:Math.PI},LESSON=null;
 // the director: turns lesson beats into random-but-sensible movement (nothing is fixed, only the board work)
@@ -576,19 +575,19 @@ $('bNew').addEventListener('click',()=>newSeed(Math.floor(Math.random()*9000+100
 applyOutfit(pickOutfit());newStepsFor(SEED);simReset();$('load').style.display='none';requestAnimationFrame(loop);
 // ---------- automation contract (used by the GitHub workflow) ----------
 window.TOPIC_IDS=LESSONS.map(l=>l.id);
-const TAGS='#تعلم_الانجليزية #انجليزي #اللغة_الانجليزية #learnenglish #english #englishgrammar #shorts #reels';
-function computeDur(){simReset();let g=0;while(!sim.done&&g<45*30){step(1/30);g++;}SCHED=Object.assign({},sim.sched);DUR=clamp(g/30+.9,8,20);simReset();return DUR;}
+const TAGS='#تعلم_الانجليزية #انجليزي #تعلم_اللغة_الانجليزية #learnenglish #english #speakenglish #shorts #reels';
+function computeDur(){simReset();let g=0;while(!sim.done&&g<45*30){step(1/30);g++;}SCHED=Object.assign({},sim.sched);DUR=clamp(g/30+.9,8,30);simReset();return DUR;}
 let _frameT=-1;
 window.loadTopic=(id,seed,opts)=>{opts=opts||{};window.__manual=true;playing=false;$('cDbg').checked=false;$('info').textContent='';
   FORCE_LESSON=id;SEED=String(seed);ACTION=opts.action||'';$('sAct').value=ACTION;SPEECH=null;LIP=null;
   $('sOutfit').value=(opts.outfit===undefined||opts.outfit===''||opts.outfit<0)?'':String(opts.outfit);
   applyOutfit(pickOutfit());newStepsFor(SEED);computeDur();_frameT=-1;
   return {id:LESSON.id,title:LESSON.name,ar:LESSON.ar,kind:'classroom',variant:(OUTFITS_RP[pickOutfit()%OUTFITS_RP.length][0])+'/'+(ACTION||'lesson'),total:DUR,
-    utter:CUR_ITEMS.map((it,i)=>({idx:i,parts:it.parts})),
-    caption:'📚 درس اليوم: '+LESSON.ar+'\nToday\'s lesson: '+LESSON.name+'\n\nاكتب إجابتك في التعليقات! 👇\nComment your answer. A wrong answer, and I will punish you! 😈',tags:TAGS};};
+    utter:CUR_ITEMS.map((it,i)=>({idx:i,parts:it.parts,pause:it.pause||0})),
+    caption:'📚 درس اليوم: '+LESSON.ar+'\nToday\'s lesson: '+LESSON.name+'\n\nاكتب إجابتك في التعليقات! 👇\nWrite your answer in the comments. A wrong answer, and I will punish you! 😈',tags:TAGS};};
 // after the real voice clips are measured, rebuild the timeline so the teacher moves to the speech
 window.setSpeech=(durs)=>{SPEECH=durs;newStepsFor(SEED);computeDur();_frameT=-1;return {total:DUR,sched:SCHED};};
-window.setTotal=(x)=>{DUR=clamp(x,8,20);_frameT=-1;return DUR;};
+window.setTotal=(x)=>{DUR=clamp(x,8,30);_frameT=-1;return DUR;};
 window.setLip=(env)=>{LIP=env;_frameT=-1;return true;};
 function stepTo(t){if(_frameT<0||t<sim.t-1e-6)simReset();while(sim.t<t-1e-6){step(Math.min(1/30,t-sim.t));}_frameT=t;}
 window.frameJPEG=(t)=>{t=clamp(t,0,DUR);stepTo(t);renderFrame();return canvas.toDataURL('image/jpeg',.92).split(',')[1];};
