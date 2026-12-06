@@ -23,6 +23,14 @@
       "fb_id": "1426544876216970",
       "variant": "Burgundy + charcoal/lesson",
       "seed": 572676931
+    },
+    {
+      "id": "shopping",
+      "kind": "classroom",
+      "date": "2026-12-06",
+      "fb_id": "1627529352476157",
+      "variant": "Sky blue + white/lesson",
+      "seed": 1048210045
     }
   ]
 }
