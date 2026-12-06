@@ -2,7 +2,7 @@ name: Tech and Gaming Shorts
 
 on:
   schedule:
-    - cron: "50 13,19 * * *"   # runs 13:50 and 19:50 UTC, posts when the render finishes
+  #  - cron: "50 13,19 * * *"   # runs 13:50 and 19:50 UTC, posts when the render finishes
   workflow_dispatch:
     inputs:
       topic:
