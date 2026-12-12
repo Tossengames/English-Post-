@@ -224,6 +224,17 @@
       "topic": "all",
       "date": "2026-12-11",
       "fb_id": "1114091914994201"
+    },
+    {
+      "uid": "fd7434ecb008aa73",
+      "title": "GPT-6.3 Astra",
+      "url": "https://openai.com/index/introducing-gpt-6-3-astra/",
+      "source": "openai.com",
+      "persona": "skeptic",
+      "format": "quick_hit",
+      "topic": "all",
+      "date": "2026-12-12",
+      "fb_id": "29937796295846543"
     }
   ]
 }
