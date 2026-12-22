@@ -334,6 +334,17 @@
       "topic": "all",
       "date": "2026-12-21",
       "fb_id": "1481356783562826"
+    },
+    {
+      "uid": "6a1342767d7bab84",
+      "title": "Claude Opus 5.6 requires data retention by default",
+      "url": "https://claude.com/changelog/claude-opus-5-6-data-retention",
+      "source": "claude.com",
+      "persona": "deadpan",
+      "format": "three_things",
+      "topic": "all",
+      "date": "2026-12-22",
+      "fb_id": "1855536652319204"
     }
   ]
 }
