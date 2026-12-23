@@ -345,6 +345,17 @@
       "topic": "all",
       "date": "2026-12-22",
       "fb_id": "1855536652319204"
+    },
+    {
+      "uid": "76f7493fededd6c3",
+      "title": "Show HN: Inferrax \u2013 Rust and Metal 4.1 LLM engine running 95B MoE in 23 GiB",
+      "url": "https://github.com/erfanzar/inferrex",
+      "source": "github.com",
+      "persona": "hype",
+      "format": "breakdown",
+      "topic": "all",
+      "date": "2026-12-23",
+      "fb_id": "1509117647853150"
     }
   ]
 }
